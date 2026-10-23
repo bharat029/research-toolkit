@@ -11,11 +11,11 @@ Ask a question; it searches the web (Tavily), arXiv and the Hugging Face Hub, an
 ## How we'll tell it works
 
 ### Questions
-- [ ] 1. (web) Which flags does llama-server take for speculative decoding with a draft model, and what does each one do?
+- [x] 1. (web) Which flags does llama-server take for speculative decoding with a draft model, and what does each one do?
   - names the draft model flag (`--spec-draft-model` / `-md`), the draft length limits (`--spec-draft-n-max`, `--spec-draft-n-min`) and `--spec-draft-p-min`, each with what it does
   - uses the current flag names, not older ones like `--draft-max`
   - cites llama.cpp's own docs or source
-- [ ] 2. (web) What does Tavily's free tier include per month, and what happens when you run out?
+- [x] 2. (web) What does Tavily's free tier include per month, and what happens when you run out?
   - gives the monthly credit allowance and when it resets
   - says what happens when credits run out
   - cites tavily.com
