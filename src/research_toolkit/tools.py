@@ -34,17 +34,6 @@ def web_search(
 ) -> str:
     """Search the web for information.
 
-    Each result's content is a few excerpts from the page that match the query, not the whole page.
-    A "[...]" in content marks page text that was skipped between excerpts, and the last excerpt can stop
-    mid-section: the page says more than you see.
-
-    How to search:
-        1. Start with search_depth "basic". Repeat this step for follow-up questions.
-        2. If the excerpts are off-topic or too thin to answer the question, search again with "advanced":
-           longer excerpts that stay closer to the query, at twice the cost.
-        3. If one result looks right but its excerpts aren't enough, read that page with extract_page.
-           Use include_raw_content only when you need several whole pages at once; it makes the results very long.
-
     Args:
         query: The query to search for.
         search_depth: How the excerpts in each result's content are made.
