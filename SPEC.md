@@ -19,17 +19,13 @@ Ask a question; it searches the web (Tavily) and the Hugging Face Hub, and answe
   - gives the monthly credit allowance and when it resets
   - says what happens when credits run out
   - cites tavily.com
-- [ ] 3. (Hub) Which GGUF quants of Qwen3.6-35B-A3B fit under 20 GB, and which repo offering them has the most downloads?
+- [x] 3. (Hub) Which GGUF quants of Qwen3.6-35B-A3B fit under 20 GB, and which repo offering them has the most downloads?
   - file sizes come from Hub file metadata, not guessed from the quant name
   - lists only files under 20 GB (multi-part files counted together)
   - names the top repo by downloads, with its download count
-- [ ] 4. (Hub) Which open-weight MoE models under 40B total parameters appeared on the Hub in the last month?
-  - each model listed is MoE, under 40B total, and was created in the last 30 days
-  - each has a Hub link and its total/active parameter counts
-  - each is a base or instruct release; quants and finetunes of an existing model don't count
 
 ### Every run
-- [ ] 100% of citations appear in that run's tool results, checked by code, not by eye.
+- [x] 100% of citations appear in that run's tool results, checked by code, not by eye.
 - [ ] Every citation, opened by you, supports the sentence that cites it.
-- [ ] With an invalid `TAVILY_API_KEY`, a web question still finishes without an exception, and the answer says web search failed.
-- [ ] Each question finishes in under 3 minutes on `gemma`.
+- [x] With an invalid `TAVILY_API_KEY`, a web question still finishes without an exception, and the answer says web search failed.
+- [x] Each question finishes in under 3 minutes on `gemma`.

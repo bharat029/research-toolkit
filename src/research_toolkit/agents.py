@@ -2,7 +2,15 @@ from langchain.agents import create_agent
 from langchain_llama_cpp import ChatLlama
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
-from research_toolkit.tools import extract_page, web_search
+from research_toolkit.tools import (
+    extract_page,
+    list_daily_papers,
+    list_models,
+    list_papers,
+    model_info,
+    paper_info,
+    web_search,
+)
 
 
 class ResearchAgentResponse(BaseModel):
@@ -22,6 +30,16 @@ RESEARCH_AGENT_SYSTEM_PROMPT = """
 <role>You are a research agent. Answer questions only from the sources your tools return, never from your own knowledge.</role>
 <instructions>
 <search>Be thorough in your search. For a multipart question ensure that you have enough information to answer all the questions before giving the final answer.</search>
+<planning>Before your first tool call, break the question into small tasks that each need one or two tool calls, then do them one by one, checking each result before moving to the next.
+<example>
+Question: Which dense models under 10B from Mistral came out this year, and what context length does each support?
+Tasks:
+1. list_models(author="mistralai", num_parameters="max:10B", sort="created_at") to get the candidates.
+2. Keep only those created this year that are original releases, not quants or finetunes.
+3. model_info on each one left to read its context length.
+4. Answer, citing each model's Hub page.
+</example>
+</planning>
 <sources>Ensure to use the latest sources or official docs where ever possible.</sources>
 <tool_use>Use all the tools you have fully if you feel that any key info you need to give a complete answer is missing.</tool_use>
 <response>Keep the final response brief and to the point but don't forget to include citations.</response>
@@ -44,6 +62,11 @@ def create_research_agent() -> CompiledStateGraph:
         tools=[
             web_search,
             extract_page,
+            list_models,
+            model_info,
+            list_papers,
+            list_daily_papers,
+            paper_info,
         ],
         name="Research Agent",
-    ).with_config(recursion_limit=10)
+    ).with_config(recursion_limit=20)
