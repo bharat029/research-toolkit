@@ -1,10 +1,10 @@
 # Project 1, part 1: research assistant
 
 ## Goal
-Ask a question; it searches the web (Tavily), arXiv and the Hugging Face Hub, and answers with citations to the sources it used. Runs on `gemma` through `ChatLlama`, with the search APIs bound directly as tools.
+Ask a question; it searches the web (Tavily) and the Hugging Face Hub, and answers with citations to the sources it used. Runs on `gemma` through `ChatLlama`, with the search APIs bound directly as tools.
 
 ## Requirements
-- Tools for Tavily, arXiv and the Hub.
+- Tools for Tavily and the Hub.
 - Every citation is a source a tool returned in this run.
 - Tool errors are handled inside the tool.
 
@@ -19,17 +19,11 @@ Ask a question; it searches the web (Tavily), arXiv and the Hugging Face Hub, an
   - gives the monthly credit allowance and when it resets
   - says what happens when credits run out
   - cites tavily.com
-- [ ] 3. (arXiv) What are the main approaches to speculative decoding since 2023? Give one paper for each.
-  - at least three distinct approaches (e.g. a separate draft model, extra decoding heads, feature-level drafting, draft-free n-gram/lookahead)
-  - each with an arXiv id whose paper is about that approach
-- [ ] 4. (arXiv) What does recent work say about how quantizing the KV cache (e.g. 8-bit) affects quality at long context?
-  - at least two arXiv papers on KV-cache quantization
-  - says at what bit-width quality starts to drop, and on what long-context measure
-- [ ] 5. (Hub) Which GGUF quants of Qwen3.6-35B-A3B fit under 20 GB, and which repo offering them has the most downloads?
+- [ ] 3. (Hub) Which GGUF quants of Qwen3.6-35B-A3B fit under 20 GB, and which repo offering them has the most downloads?
   - file sizes come from Hub file metadata, not guessed from the quant name
   - lists only files under 20 GB (multi-part files counted together)
   - names the top repo by downloads, with its download count
-- [ ] 6. (Hub) Which open-weight MoE models under 40B total parameters appeared on the Hub in the last month?
+- [ ] 4. (Hub) Which open-weight MoE models under 40B total parameters appeared on the Hub in the last month?
   - each model listed is MoE, under 40B total, and was created in the last 30 days
   - each has a Hub link and its total/active parameter counts
   - each is a base or instruct release; quants and finetunes of an existing model don't count
