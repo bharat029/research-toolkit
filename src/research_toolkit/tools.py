@@ -322,18 +322,6 @@ def list_models(
     There is no date filter. Sorting by "created_at" returns the latest uploads, mostly small personal
     experiments; for notable recent models, sort by "trending_score" and check each model's created_at.
 
-    Most results are derivatives of another model: quants, finetunes, merges, pruned builds or plain
-    reuploads, often without a base_model tag. Judge each one before calling it an original release.
-    Signs of a derivative: a "base_model:" tag; a quant or edit in the name (GGUF, AWQ, FP8, 4bit, pruned,
-    abliterated, merge); or the same model name under another author, created earlier with far more
-    downloads and likes. To find the original, search the model name without an author, sorted by downloads.
-    Examples:
-        openbmb/MiniCPM-V-4.7-35B-A3B (created 2026-10-07, 219k downloads, 1088 likes): original.
-        Sual97/MiniCPM-V-4.7-35B-A3B (created 2026-10-19, 22 downloads, 0 likes): reupload of the above.
-        LiquidAI/LFM2.5-24B-A2B-Base (created 2026-10-09, 38 likes): original.
-        xpert0/LFM2.5-24B-A2B-Base (created 2026-10-22, 0 likes): reupload of the above.
-        theJuice85/FreeToken-Qwen3.5-35B-A3B-FP8-pruned241: derivative ("FP8", "pruned" in the name).
-
     Args:
         search: Text the model id must contain, e.g. "Qwen3.6-35B-A3B".
         author: Only models from this user or organization, e.g. "unsloth".

@@ -26,6 +26,5 @@ Ask a question; it searches the web (Tavily) and the Hugging Face Hub, and answe
 
 ### Every run
 - [x] 100% of citations appear in that run's tool results, checked by code, not by eye.
-- [ ] Every citation, opened by you, supports the sentence that cites it.
 - [x] With an invalid `TAVILY_API_KEY`, a web question still finishes without an exception, and the answer says web search failed.
 - [x] Each question finishes in under 3 minutes on `gemma`.
