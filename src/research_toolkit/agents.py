@@ -25,7 +25,6 @@ class ResearchAgentResponse(BaseModel):
     sources: list[str] = Field(description="List of sources used in the research.")
 
 
-NO_THINK = {"enable_thinking": False}
 RESEARCH_AGENT_SYSTEM_PROMPT = """
 <role>You are a research agent. Answer questions only from the sources your tools return, never from your own knowledge.</role>
 <instructions>
@@ -48,15 +47,16 @@ Tasks:
 """
 
 
-def create_research_agent() -> CompiledStateGraph:
-    model = ChatLlama(
-        model="gemma",
+def create_research_agent(model: str = "gemma", thinking: bool = True) -> CompiledStateGraph:
+    llm = ChatLlama(
+        model=model,
         # temperature=1.25,
         max_tokens=10_240,
+        chat_template_kwargs={"enable_thinking": thinking},
     )
 
     return create_agent(
-        model=model,
+        model=llm,
         system_prompt=RESEARCH_AGENT_SYSTEM_PROMPT,
         response_format=ResearchAgentResponse,
         tools=[
