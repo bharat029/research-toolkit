@@ -51,7 +51,7 @@ def create_research_agent(model: str = "gemma", thinking: bool = True) -> Compil
     llm = ChatLlama(
         model=model,
         # temperature=1.25,
-        max_tokens=10_240,
+        # max_tokens=10_240,
         chat_template_kwargs={"enable_thinking": thinking},
     )
 
