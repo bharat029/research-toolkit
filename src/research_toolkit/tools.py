@@ -17,6 +17,8 @@ from tavily.errors import (
 )
 from tavily.errors import TimeoutError as TavilyTimeoutError
 
+from research_toolkit.fetch import FetchError, fetch_page
+
 
 class TavilySearchResult(BaseModel):
     url: str
@@ -124,11 +126,6 @@ def web_search(
     return json.dumps(results, ensure_ascii=False)
 
 
-class TavilyExtractResult(BaseModel):
-    url: str
-    raw_content: str
-
-
 @tool
 def extract_page(url: str) -> str:
     """Read a whole web page, as markdown.
@@ -140,79 +137,18 @@ def extract_page(url: str) -> str:
         url: The URL of the page to read.
 
     Returns:
-        The page: url, raw_content (the full page as markdown).
+        The page as markdown, with its title as the first heading and links as absolute URLs.
     """
-    tavily_client = TavilyClient()
-
     try:
-        res = tavily_client.extract(urls=url, format="markdown")
-    except InvalidAPIKeyError:
+        return fetch_page(url)
+    except FetchError as e:
         return json.dumps(
             {
-                "error": "Page extraction is unavailable: the API key is invalid. Don't call extract_page again in this run; "
-                "use the excerpts you already have and say in the answer that the page couldn't be read."
+                "error": f"{e}. Don't retry this URL; use the excerpts you already have "
+                "and say in the answer that the page couldn't be read."
             },
             ensure_ascii=False,
         )
-    except (
-        UsageLimitExceededError,
-        ForbiddenError,
-    ):  # 429 rate/credit limit; 403/432/433 plan or credit limits
-        return json.dumps(
-            {
-                "error": "Page extraction is unavailable: the usage limit was reached. Don't call extract_page again in this run; "
-                "use the excerpts you already have and say in the answer that the page couldn't be read."
-            },
-            ensure_ascii=False,
-        )
-    except (
-        BadRequestError
-    ) as e:  # Tavily's message says which argument is wrong and what it accepts
-        return json.dumps(
-            {
-                "error": f"Invalid arguments: {str(e).rstrip('.')}. Fix them and call extract_page again."
-            },
-            ensure_ascii=False,
-        )
-    except TavilyTimeoutError:
-        return json.dumps(
-            {
-                "error": "Reading the page timed out. Try once more; if it times out again, "
-                "use the excerpts you already have and say so in the answer."
-            },
-            ensure_ascii=False,
-        )
-    except (
-        requests.RequestException
-    ):  # connection failures and other HTTP statuses (e.g. 5xx)
-        return json.dumps(
-            {
-                "error": "Page extraction failed: the service couldn't be reached or had a server error. Try once more; "
-                "if it fails again, use the excerpts you already have and say so in the answer."
-            },
-            ensure_ascii=False,
-        )
-
-    if res["failed_results"]:  # the page itself couldn't be fetched (e.g. "404 page not found"); still HTTP 200
-        return json.dumps(
-            {
-                "error": f"Couldn't read {url}: {res['failed_results'][0]['error']}. "
-                "Don't retry this URL; use the excerpts you already have."
-            },
-            ensure_ascii=False,
-        )
-
-    try:
-        result = TavilyExtractResult.model_validate(res["results"][0]).model_dump()
-    except (ValidationError, IndexError):
-        return json.dumps(
-            {
-                "error": "Page extraction returned the page in an unexpected format. "
-                "Use the excerpts you already have and say so in the answer."
-            },
-            ensure_ascii=False,
-        )
-    return json.dumps(result, ensure_ascii=False)
 
 
 # --- Hugging Face Hub ---
