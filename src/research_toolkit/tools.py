@@ -7,7 +7,7 @@ from huggingface_hub import HfApi
 from huggingface_hub import errors as hf_errors
 from langchain.tools import tool
 import requests
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, ValidationError, computed_field, field_validator
 from tavily import TavilyClient
 from tavily.errors import (
     BadRequestError,

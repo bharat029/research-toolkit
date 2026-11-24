@@ -7,13 +7,10 @@ Tests marked node_readability run the real Readability.js under Node.js.
 import gzip
 import ipaddress
 import socket
-import subprocess
-import sys
 import zlib
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import httpx
 import pytest
@@ -211,11 +208,12 @@ def test_relative_links_are_made_absolute_against_the_final_url(web: FakeWeb) ->
     assert "![figure](https://docs.example.org/guide/img/fig.png)" in text
 
 
-def test_base_href_wins_over_the_page_url() -> None:
-    page = '<html><head><base href="/v2/"></head><body><a href="intro.html">x</a><img src="a.png"></body></html>'
-    soup = BeautifulSoup(fetch._absolute_links(page, "https://example.com/v1/page"), "html.parser")
-    assert soup.a is not None and soup.a["href"] == "https://example.com/v2/intro.html"
-    assert soup.img is not None and soup.img["src"] == "https://example.com/v2/a.png"
+@pytest.mark.usefixtures("node_readability")
+def test_base_href_wins_over_the_page_url(web: FakeWeb) -> None:
+    web.add(PAGE, html(LINKS_HTML.replace("<head>", '<head><base href="https://cdn.example.net/v2/">')))
+    text = fetch_page(PAGE)
+    assert "[next page](https://cdn.example.net/v2/next.html)" in text
+    assert "![figure](https://cdn.example.net/v2/img/fig.png)" in text
 
 
 @pytest.mark.usefixtures("node_readability")
@@ -394,7 +392,7 @@ SPA_SHELL = """<!doctype html><html><head><meta charset="utf-8">
 @pytest.mark.usefixtures("python_readability")
 @pytest.mark.parametrize("page", [SPA_SHELL, "<html><body></body></html>", ""])
 def test_empty_tree_in_pure_python(page: str) -> None:
-    assert fetch._html_to_markdown(page) == ""
+    assert fetch._html_to_markdown(page, PAGE)[0] == ""
 
 
 @pytest.mark.usefixtures("python_readability")
@@ -404,17 +402,18 @@ def test_spa_shell_cannot_be_simplified(web: FakeWeb) -> None:
 
 
 def test_unavailable_readability_js_falls_back_to_python(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fetch, "extract_article", lambda _: None)
-    text = fetch._html_to_markdown(ARTICLE_HTML)
+    monkeypatch.setattr(fetch, "extract_article", lambda html, url: None)
+    text, title = fetch._html_to_markdown(ARTICLE_HTML, PAGE)
     assert "This is a link in a test paragraph" in text
     assert "https://example.com/x" not in text
+    assert title == "Test Page"
 
 
 def test_a_failed_second_run_keeps_the_first_result(monkeypatch: pytest.MonkeyPatch) -> None:
     page = "<html><body><p>short shell</p><div hidden><p>" + "long hidden content " * 20 + "</p></div></body></html>"
-    results = iter(["<p>short shell</p>", None])
-    monkeypatch.setattr(fetch, "extract_article", lambda _: next(results))
-    assert fetch._html_to_markdown(page).strip() == "short shell"
+    results = iter([("<p>short shell</p>", "Shell"), None])
+    monkeypatch.setattr(fetch, "extract_article", lambda html, url: next(results))
+    assert fetch._html_to_markdown(page, PAGE) == ("short shell", "Shell")
 
 
 # Japanese text and U+2010 have no cp1252 encoding (a Western-locale Windows' default).
@@ -466,8 +465,8 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     original_js = fetch.extract_article
     original_py = readabilipy.simple_json.simple_json_from_html_string
 
-    def spy_js(page: str) -> str | None:
-        result = original_js(page)
+    def spy_js(page: str, url: str) -> tuple[str, str] | None:
+        result = original_js(page, url)
         if result is not None:
             seen.append(page)
         return result
@@ -692,7 +691,6 @@ def test_a_declaration_past_the_first_1024_bytes_is_ignored() -> None:
     "declared",
     [
         "no-such-charset",
-        "x-user-defined",
         "base64",
         "rot13",
         "undefined",
@@ -710,6 +708,10 @@ def test_an_unusable_declared_charset_falls_back_to_utf8(declared: str) -> None:
     marker = JAPANESE + " \\u0041 +AEI-"
     body = document(f'<meta charset="{declared}">', marker).encode("utf-8")
     assert f"<p>{marker}</p>" in decode(body)
+
+
+def test_x_user_defined_is_read_as_windows_1252_like_browsers() -> None:
+    assert "café" in decode(document('<meta charset="x-user-defined">', "café").encode("cp1252"))
 
 
 @pytest.mark.parametrize("declared", ["utf-16", "UTF-16LE", "utf-32"])
@@ -733,7 +735,8 @@ SPHINX_PAGE = f"""<!DOCTYPE html>
 def test_readability_js_result_gains_the_dropped_title(web: FakeWeb) -> None:
     web.add(PAGE, html(SPHINX_PAGE))
     text = fetch_page(PAGE)
-    assert text.startswith("# What’s new in 2.1.0 (Aug 30, 2023)\n\n")
+    # Readability.js's title keeps the site name that <title> adds.
+    assert text.startswith("# What’s new in 2.1.0 (Aug 30, 2023) — pandas documentation\n\n")
     assert text.count("What’s new in 2.1.0") == 1
     assert "These are the changes in pandas 2.1.0" in text
 
@@ -747,23 +750,6 @@ def test_python_result_is_not_given_a_second_title(web: FakeWeb) -> None:
 
 
 @pytest.mark.parametrize(
-    ("page", "expected"),
-    [
-        ('<head><meta property="og:title" content=" Social  title "><title>T</title></head><h1>T</h1>', "Social title"),
-        ("<title>Heading | Site</title><h1>Heading</h1>", "Heading"),
-        ("<title>Document title</title><h1>Something else</h1>", "Document title"),
-        ("<title>Doc ¶</title>", "Doc"),
-        ("<body><h1>Only heading</h1></body>", "Only heading"),
-        ('<meta property="og:title" content=""><title> </title><h1>H</h1>', "H"),
-        ("<body><p>No title</p></body>", None),
-        ("<title></title><h1><a class='headerlink'>#</a></h1>", None),
-    ],
-)
-def test_page_title(page: str, expected: str | None) -> None:
-    assert fetch._page_title(page) == expected
-
-
-@pytest.mark.parametrize(
     ("content", "expected"),
     [
         ("Body text.\n", "# Title Here\n\nBody text.\n"),
@@ -771,20 +757,18 @@ def test_page_title(page: str, expected: str | None) -> None:
         ("# Title Here\n\nBody.", "# Title Here\n\nBody."),
         ("\n## title here ¶\n\nBody.", "\n## title here ¶\n\nBody."),
         ("<p>Title Here — Site</p>Skip\n", "<p>Title Here — Site</p>Skip\n"),
-        ("# Title\n\nBody.", "# Title\n\nBody."),
         ("Title\n\nBody.", "# Title Here\n\nTitle\n\nBody."),
         ("---\n\nBody.", "# Title Here\n\n---\n\nBody."),
-        ("[Source](https://example.com/title-here)\n", "# Title Here\n\n[Source](https://example.com/title-here)\n"),
-        ("<a href='title-here'>x</a>\n", "# Title Here\n\n<a href='title-here'>x</a>\n"),
         ("[Title Here](https://example.com)\n", "[Title Here](https://example.com)\n"),
     ],
 )
-def test_with_page_title(content: str, expected: str) -> None:
-    assert fetch._with_page_title("<title>Title Here</title>", content) == expected
+def test_with_title(content: str, expected: str) -> None:
+    assert fetch._with_title(content, "Title Here") == expected
 
 
-def test_with_page_title_leaves_an_untitled_page_alone() -> None:
-    assert fetch._with_page_title("<p>x</p>", "Body.") == "Body."
+@pytest.mark.parametrize("title", ["", "  ", "—"])
+def test_a_title_without_words_is_not_added(title: str) -> None:
+    assert fetch._with_title("Body.", title) == "Body."
 
 
 @pytest.mark.parametrize(
@@ -792,46 +776,31 @@ def test_with_page_title_leaves_an_untitled_page_alone() -> None:
     [("Rust", "Trust the compiler."), ("Go", "Algorithms make this possible."), ("Rust Guide", "# Rust Gui\n")],
 )
 def test_partial_words_do_not_match(title: str, content: str) -> None:
-    assert fetch._with_page_title(f"<title>{title}</title>", content) == f"# {title}\n\n{content}"
-
-
-def test_code_span_contents_count_as_visible() -> None:
-    content = "# The `<input>` element\n\nBody."
-    assert fetch._with_page_title("<title>The &lt;input&gt; element</title>", content) == content
+    assert fetch._with_title(content, title) == f"# {title}\n\n{content}"
 
 
 @pytest.mark.parametrize(
-    ("title_html", "content"),
+    ("title", "content"),
     [
-        ("Comparing x &lt; 5 and y &gt; 3", "# Comparing x < 5 and y > 3\n\nBody."),
-        ("Using &lt;T&gt;", "# Using \\<T\\>\n\nBody."),
+        ("The <input> element", "# The `<input>` element\n\nBody."),
+        ("Comparing x < 5 and y > 3", "# Comparing x < 5 and y > 3\n\nBody."),
+        ("Using <T>", "# Using \\<T\\>\n\nBody."),
     ],
 )
-def test_literal_angle_brackets_count_as_visible(title_html: str, content: str) -> None:
-    assert fetch._with_page_title(f"<title>{title_html}</title>", content) == content
-
-
-@pytest.mark.parametrize("opener", ["](", "<a", "`", "\\"])
-def test_unterminated_markup_on_a_long_first_line(opener: str) -> None:
-    # Linear in the line's length: a quadratic scan of 200,000 openers wouldn't finish in time.
-    content = opener * 200_000
-    assert fetch._with_page_title("<title>Title Here</title>", content) == f"# Title Here\n\n{content}"
+def test_markup_around_the_title_still_matches(title: str, content: str) -> None:
+    assert fetch._with_title(content, title) == content
 
 
 @pytest.mark.parametrize(
-    ("title_html", "heading"),
+    ("title", "heading"),
     [
-        ("Using &lt;T&gt;", "# Using \\<T\\>"),
-        ("__init__ and *args", "# \\_\\_init\\_\\_ and \\*args"),
-        ("[Draft] R&amp;D #3 `x` | a~b \\ c", "# \\[Draft\\] R\\&D \\#3 \\`x\\` \\| a\\~b \\\\ c"),
+        ("Using <T>", r"# Using \<T\>"),
+        ("__init__ and *args", r"# \_\_init\_\_ and \*args"),
+        (r"[Draft] R&D #3 `x` | a~b \ c", r"# \[Draft\] R\&D \#3 \`x\` \| a\~b \\ c"),
     ],
 )
-def test_heading_escapes_markdown_and_html(title_html: str, heading: str) -> None:
-    assert fetch._with_page_title(f"<title>{title_html}</title>", "Body.") == f"{heading}\n\nBody."
-
-
-def test_title_with_no_word_characters_is_not_matched() -> None:
-    assert fetch._with_page_title("<title>—</title>", "Body.") == "# —\n\nBody."
+def test_heading_escapes_markdown_and_html(title: str, heading: str) -> None:
+    assert fetch._with_title("Body.", title) == f"{heading}\n\nBody."
 
 
 # --- Response size cap --------------------------------------------------------------------------------------------
@@ -927,16 +896,6 @@ def test_the_cap_counts_decompressed_bytes(web: FakeWeb) -> None:
     assert fetch_error() == too_large()
 
 
-@pytest.mark.usefixtures("small_cap")
-def test_a_redirect_body_is_not_read(web: FakeWeb) -> None:
-    body = Body()
-    web.add(PAGE, httpx.Response(302, content=body.stream(), headers={"location": "https://example.com/final"}))
-    web.add("https://example.com/final", plain("done"))
-    assert fetch_page(PAGE) == f"{RAW_PLAIN}done"
-    assert body.chunks_sent == 0
-    assert web.urls() == [PAGE, "https://example.com/final"]
-
-
 def test_a_redirect_loop_is_refused(web: FakeWeb) -> None:
     web.add(PAGE, httpx.Response(302, headers={"location": PAGE}))
     assert "TooManyRedirects" in fetch_error()
@@ -957,64 +916,10 @@ def raw_deflate(data: bytes) -> bytes:
 
 
 @pytest.mark.usefixtures("small_cap")
-def test_a_compression_bomb_never_decodes_past_the_cap(web: FakeWeb, monkeypatch: pytest.MonkeyPatch) -> None:
-    # One small chunk that inflates to 10,000 times the cap: no step may produce more than the room left plus one byte.
-    outputs: list[int] = []
-    real = zlib.decompressobj
-
-    class Spy:
-        def __init__(self, *args: Any) -> None:
-            self._z = real(*args)
-
-        @property
-        def unconsumed_tail(self) -> bytes:
-            return self._z.unconsumed_tail
-
-        @property
-        def eof(self) -> bool:
-            return self._z.eof
-
-        def decompress(self, data: bytes, max_length: int = 0) -> bytes:
-            out = self._z.decompress(data, max_length)
-            outputs.append(len(out))
-            return out
-
-    monkeypatch.setattr(zlib, "decompressobj", Spy)
-    bomb = gzip.compress(b"a" * (CAP * 10_000))
-    assert len(bomb) < CAP * 50
-    web.add(PAGE, encoded(bomb, "gzip"))
-    assert fetch_error() == too_large()
-    assert outputs and max(outputs) <= CAP + 1
-    assert sum(outputs) <= CAP + 1
-
-
-@pytest.mark.usefixtures("small_cap")
-@pytest.mark.parametrize(
-    ("coding", "encode"), [("gzip", gzip.compress), ("deflate", zlib.compress), ("deflate", raw_deflate)]
-)
-def test_data_after_the_compressed_stream_is_not_read(
-    web: FakeWeb, coding: str, encode: Callable[[bytes], bytes]
-) -> None:
-    trailing = Body(fill=b"\x00")
-
-    def stream() -> Iterator[bytes]:
-        yield encode(b"t" * 10)
-        yield from trailing.stream()
-
-    web.add(
-        PAGE,
-        httpx.Response(200, content=stream(), headers={"content-type": "text/plain", "content-encoding": coding}),
-    )
-    assert fetch_page(PAGE) == f"{RAW_PLAIN}{'t' * 10}"
-    assert trailing.chunks_sent <= 1
-
-
-@pytest.mark.usefixtures("small_cap")
 @pytest.mark.parametrize(
     ("coding", "encode"),
     [
         ("gzip", gzip.compress),
-        ("x-gzip", gzip.compress),
         ("GZIP", gzip.compress),
         ("identity, gzip", gzip.compress),
         ("deflate", zlib.compress),
@@ -1032,18 +937,17 @@ def test_an_identity_coding_is_read_as_is(web: FakeWeb) -> None:
     assert fetch_page(PAGE) == f"{RAW_PLAIN}plain"
 
 
-@pytest.mark.parametrize("coding", ["br", "zstd", "gzip, gzip", "compress"])
-def test_a_coding_that_cannot_be_bounded_is_refused(web: FakeWeb, coding: str) -> None:
+# x-gzip: an old alias of gzip that httpx doesn't decode.
+@pytest.mark.parametrize("coding", ["br", "zstd", "gzip, gzip", "compress", "x-gzip"])
+def test_a_coding_other_than_gzip_or_deflate_is_refused(web: FakeWeb, coding: str) -> None:
     web.add(PAGE, encoded(b"\x00\x01\x02", coding))
-    message = fetch_error()
-    assert "Unsupported content encoding" in message
-    assert "only gzip, deflate are decoded" in message
+    assert fetch_error() == f"Failed to fetch {PAGE}: unsupported content encoding {coding}"
 
 
 @pytest.mark.parametrize("coding", ["gzip", "deflate"])
 def test_a_corrupt_body_is_a_decoding_error(web: FakeWeb, coding: str) -> None:
     web.add(PAGE, encoded(b"\xff" * 64, coding))
-    assert "Error decoding the response body" in fetch_error()
+    assert fetch_error().startswith(f"Failed to fetch {PAGE}: DecodingError(")
 
 
 # --- Private-address guard ----------------------------------------------------------------------------------------
@@ -1150,15 +1054,16 @@ def test_guard_uses_the_real_resolver() -> None:
 
 
 @pytest.fixture
-def fresh_probe(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fetch, "_probed", False)
-    monkeypatch.setattr(fetch, "_node", None)
+def fresh_probe() -> Iterator[None]:
+    fetch._probe.cache_clear()
+    yield
+    fetch._probe.cache_clear()
 
 
 @pytest.mark.usefixtures("fresh_probe")
 def test_no_node_on_path(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
     monkeypatch.setattr(fetch.shutil, "which", lambda _: None)
-    assert fetch.extract_article(ARTICLE_HTML) is None
+    assert fetch.extract_article(ARTICLE_HTML, PAGE) is None
     assert "Node.js was not found on PATH" in caplog.text
 
 
@@ -1171,53 +1076,14 @@ def test_probe_runs_once_per_process(monkeypatch: pytest.MonkeyPatch) -> None:
     assert probes == [True]
 
 
-def test_kill_tree_uses_taskkill_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    runs: list[list[str]] = []
-    killed: list[bool] = []
-
-    class Proc:
-        pid = 4242
-
-        def kill(self) -> None:
-            killed.append(True)
-
-    monkeypatch.setattr(fetch.sys, "platform", "win32")
-    monkeypatch.setattr(fetch.subprocess, "run", lambda argv, **_: runs.append(argv))
-    fetch._kill_tree(cast("subprocess.Popen[str]", Proc()))
-    assert runs == [["taskkill", "/F", "/T", "/PID", "4242"]]
-    assert killed == [True]
-
-
-def test_kill_tree_kills_the_child_when_taskkill_fails(monkeypatch: pytest.MonkeyPatch) -> None:
-    killed: list[bool] = []
-    timeouts: list[Any] = []
-
-    class Proc:
-        pid = 4242
-
-        def kill(self) -> None:
-            killed.append(True)
-
-    def run(argv: list[str], **kwargs: Any) -> None:
-        timeouts.append(kwargs.get("timeout"))
-        raise OSError("taskkill is blocked")
-
-    monkeypatch.setattr(fetch.sys, "platform", "win32")
-    monkeypatch.setattr(fetch.subprocess, "run", run)
-    fetch._kill_tree(cast("subprocess.Popen[str]", Proc()))
-    assert timeouts == [fetch.KILL_TIMEOUT_SECONDS]
-    assert killed == [True]
-
-
+@pytest.mark.usefixtures("node_readability")
 def test_hanging_extraction_is_killed_and_falls_back(
-    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, tmp_path: Path
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    # Python stands in for node, and runs an "ExtractArticle.js" that sleeps forever.
-    (tmp_path / "ExtractArticle.js").write_text("import time\ntime.sleep(3600)\n")
-    monkeypatch.setattr(fetch, "node_path", lambda: sys.executable)
-    monkeypatch.setattr(fetch, "_javascript_dir", lambda: tmp_path)
+    # A script that keeps node running for an hour in place of Readability.js.
+    monkeypatch.setattr(fetch, "_READABILITY_JS", "setTimeout(() => {}, 3600000);")
     monkeypatch.setattr(fetch, "EXTRACT_TIMEOUT_SECONDS", 1.0)
-    text = fetch._html_to_markdown(ARTICLE_HTML)
+    text, _ = fetch._html_to_markdown(ARTICLE_HTML, PAGE)
     assert "did not finish within 1 s and was killed" in caplog.text
     assert "This is a link in a test paragraph" in text
     assert "https://example.com/x" not in text

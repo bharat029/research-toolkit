@@ -19,6 +19,7 @@ dependencies = [
     "python-dotenv>=1.2.4",
     "readabilipy>=0.3.0",
     "tavily-python>=0.8.5",
+    "w3lib>=2.6.0",
 ]
 
 [build-system]

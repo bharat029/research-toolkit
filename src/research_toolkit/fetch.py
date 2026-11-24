@@ -6,30 +6,23 @@ pure-Python extractor (which drops link targets) when Node.js can't run it.
 """
 
 import codecs
+import functools
 import ipaddress
 import json
 import logging
-import os
 import re
 import shutil
-import signal
 import socket
 import subprocess
-import sys
-import tempfile
 import threading
-import zlib
-from collections.abc import Generator
-from contextlib import contextmanager
-from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urljoin
 
 import httpx
 import markdownify
 import readabilipy
 import readabilipy.simple_json
 from bs4 import BeautifulSoup, Tag
+from w3lib.encoding import html_body_declared_encoding
 
 log = logging.getLogger(__name__)
 
@@ -42,7 +35,7 @@ TIMEOUT_SECONDS = 30.0
 MAX_RESPONSE_BYTES = 5 * 1024 * 1024
 # Markdown first: a site that negotiates content serves it directly, and it's returned as is.
 ACCEPT = "text/markdown, text/html;q=0.9, */*;q=0.8"
-# The only codings decoded, both with bounded output (see _BoundedInflater).
+# Without this httpx would also offer zstd (installed with langsmith) and decode it with no limit on its output.
 ACCEPT_ENCODING = "gzip, deflate"
 
 
@@ -53,8 +46,9 @@ class FetchError(Exception):
 def fetch_page(url: str) -> str:
     """Fetch ``url`` and return it for a model.
 
-    HTML becomes markdown, with the page title as a ``#`` heading on top. Markdown served by the site comes back as
-    is. Anything else (JSON, plain text, ...) comes back as it was served, after a line naming its content type.
+    HTML becomes markdown, with the page title as a ``#`` heading on top and links as absolute URLs. Markdown served
+    by the site comes back as is. Anything else (JSON, plain text, ...) comes back as it was served, after a line
+    naming its content type.
 
     Raises:
         FetchError: the URL is invalid or refused (a non-public address), the request failed or timed out, the
@@ -67,10 +61,10 @@ def fetch_page(url: str) -> str:
     if _is_markdown(content_type):
         return text
     if _is_html(text, content_type):
-        content = _html_to_markdown(_absolute_links(text, str(response.url)))
+        content, title = _html_to_markdown(text, str(response.url))
         if not content:
             raise FetchError(f"Failed to fetch {url}: no text could be extracted from its HTML")
-        return _with_page_title(text, content)
+        return _with_title(content, title)
     declared = content_type or "(not declared)"
     return f"Content type {declared} cannot be simplified to markdown, but here is the raw content:\n{text}"
 
@@ -82,49 +76,34 @@ def _get(url: str) -> tuple[httpx.Response, bytes]:
     """GET ``url`` (redirects followed, every hop through the address guard) and read its body under the cap."""
     too_large = f"Failed to fetch {url}: the response body is larger than the {MAX_RESPONSE_BYTES} byte limit"
     headers = {"User-Agent": USER_AGENT, "Accept": ACCEPT, "Accept-Encoding": ACCEPT_ENCODING}
+    body = bytearray()
     try:
         with httpx.Client(
             headers=headers,
             timeout=TIMEOUT_SECONDS,
+            follow_redirects=True,
             event_hooks={"request": [_refuse_private_destination]},
         ) as client:
-            with _stream_get(client, url) as response:
+            with client.stream("GET", url) as response:
                 if response.status_code >= 400:
                     raise FetchError(f"Failed to fetch {url}: status code {response.status_code}")
+                codings = [c.strip().lower() for c in response.headers.get("content-encoding", "").split(",")]
+                codings = [c for c in codings if c not in ("", "identity")]
+                if len(codings) > 1 or (codings and codings[0] not in ("gzip", "deflate")):
+                    raise FetchError(f"Failed to fetch {url}: unsupported content encoding {', '.join(codings)}")
                 # Refused before reading anything when the size is declared; otherwise the read stops at the cap.
                 length = _declared_length(response)
                 if length is not None and length > MAX_RESPONSE_BYTES:
                     raise FetchError(f"{too_large} (it declares {length} bytes)")
-                body, truncated = _read_capped(response, MAX_RESPONSE_BYTES)
-                if truncated:
-                    raise FetchError(too_large)
+                for chunk in response.iter_bytes():
+                    body += chunk
+                    if len(body) > MAX_RESPONSE_BYTES:
+                        raise FetchError(too_large)
     except httpx.TimeoutException as e:
         raise FetchError(f"Failed to fetch {url}: timed out after {TIMEOUT_SECONDS:g} s: {e!r}") from e
     except (httpx.HTTPError, httpx.InvalidURL) as e:
         raise FetchError(f"Failed to fetch {url}: {e!r}") from e
-    return response, body
-
-
-@contextmanager
-def _stream_get(client: httpx.Client, url: str) -> Generator[httpx.Response]:
-    """GET ``url`` with redirects followed, yielding the final response unread.
-
-    httpx's own redirect handling reads each redirect's body whole, so a redirect with an endless body would get round
-    the cap; here each hop is closed unread. The request hooks still run before every hop.
-    """
-    response = client.send(client.build_request("GET", url), stream=True, follow_redirects=False)
-    try:
-        hops = 0
-        while response.next_request is not None:
-            hops += 1
-            if hops > client.max_redirects:
-                raise httpx.TooManyRedirects("Exceeded maximum allowed redirects.", request=response.next_request)
-            next_request = response.next_request
-            response.close()
-            response = client.send(next_request, stream=True, follow_redirects=False)
-        yield response
-    finally:
-        response.close()
+    return response, bytes(body)
 
 
 def _declared_length(response: httpx.Response) -> int | None:
@@ -133,84 +112,6 @@ def _declared_length(response: httpx.Response) -> int | None:
         return int(response.headers["content-length"])
     except (KeyError, ValueError):
         return None
-
-
-class _BoundedInflater:
-    """Incremental gzip or deflate decoding whose output per call is bounded.
-
-    httpx inflates each network chunk whole, so one small chunk of a compression bomb could allocate far past the cap
-    before any check saw it. zlib's ``max_length`` stops each call at the room left instead.
-    """
-
-    def __init__(self, coding: str) -> None:
-        self._gzip = coding in ("gzip", "x-gzip")
-        self._first = True
-        self._z = zlib.decompressobj(zlib.MAX_WBITS | 16 if self._gzip else zlib.MAX_WBITS)
-
-    @property
-    def unconsumed_tail(self) -> bytes:
-        return self._z.unconsumed_tail
-
-    @property
-    def eof(self) -> bool:
-        return self._z.eof
-
-    def decompress(self, data: bytes, max_length: int) -> bytes:
-        try:
-            out = self._z.decompress(data, max_length)
-        except zlib.error as e:
-            if self._first and not self._gzip:
-                # Servers often send deflate raw, without zlib's wrapper; httpx retries the same way.
-                self._first = False
-                self._z = zlib.decompressobj(-zlib.MAX_WBITS)
-                return self.decompress(data, max_length)
-            raise httpx.DecodingError(f"Error decoding the response body: {e}")
-        self._first = False
-        return out
-
-    def flush(self) -> bytes:
-        return self._z.flush()
-
-
-def _inflater_for(response: httpx.Response) -> _BoundedInflater | None:
-    """The decoder a response's Content-Encoding needs, or None for none.
-
-    Any coding other than a single gzip or deflate (br, zstd, a chain) is refused rather than decoded without a bound.
-    """
-    codings = [coding.strip().lower() for coding in response.headers.get("content-encoding", "").split(",")]
-    codings = [coding for coding in codings if coding not in ("", "identity")]
-    if not codings:
-        return None
-    if len(codings) == 1 and codings[0] in ("gzip", "x-gzip", "deflate"):
-        return _BoundedInflater(codings[0])
-    raise httpx.DecodingError(f"Unsupported content encoding {', '.join(codings)}: only {ACCEPT_ENCODING} are decoded")
-
-
-def _read_capped(response: httpx.Response, limit: int) -> tuple[bytes, bool]:
-    """Read a streamed body, stopping once it passes ``limit`` bytes: the body (at most ``limit`` bytes) and whether
-    it was cut short."""
-    inflater = _inflater_for(response)
-    body = bytearray()
-    for raw in response.iter_raw():
-        pending = raw
-        while pending:
-            room = limit - len(body)
-            if inflater is None:
-                out, pending = pending[: room + 1], b""
-            else:
-                out = inflater.decompress(pending, room + 1)
-                pending = inflater.unconsumed_tail
-            body += out
-            if len(body) > limit:
-                return bytes(body[:limit]), True
-            if inflater is not None and inflater.eof:
-                # The compressed stream is complete; whatever follows it isn't part of the body.
-                return bytes(body), False
-    if inflater is not None:
-        body += inflater.flush()
-    if len(body) > limit:
-        return bytes(body[:limit]), True
-    return bytes(body), False
 
 
 # --- The private-address guard ------------------------------------------------------------------------------------
@@ -255,31 +156,11 @@ def _decode_text(response: httpx.Response, content: bytes) -> str:
     return content.decode(response.encoding or "utf-8", errors="replace")
 
 
-class _MetaCharset(HTMLParser):
-    """Finds the first ``<meta>`` that declares a charset."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.declared: str | None = None
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag != "meta" or self.declared is not None:
-            return
-        values = {name: (value or "").strip() for name, value in attrs}
-        if values.get("charset"):
-            self.declared = values["charset"]
-        elif values.get("http-equiv", "").lower() == "content-type":
-            found = re.search(r"""charset\s*=\s*["']?\s*([^\s"';]+)""", values.get("content", ""), re.IGNORECASE)
-            if found:
-                self.declared = found.group(1)
-
-
 def _decode_page(response: httpx.Response, content: bytes) -> str:
     """Decode a body, honoring a charset the HTML declares only in a ``<meta>`` tag.
 
     A byte order mark or a header charset wins. Otherwise the first 1024 bytes of an HTML (or untyped) body are
-    scanned for a declaration; one Python doesn't know, or that isn't an ASCII-compatible web text encoding, is
-    ignored.
+    scanned for a declaration, which w3lib resolves to a codec as browsers do; one it can't resolve is ignored.
     """
     media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if (
@@ -288,25 +169,10 @@ def _decode_page(response: httpx.Response, content: bytes) -> str:
         or content.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
     ):
         return _decode_text(response, content)
-    scan = _MetaCharset()
-    # Latin-1 maps every byte to one character, so an ASCII declaration reads the same whatever the real encoding.
-    scan.feed(content[:1024].decode("latin-1"))
-    if scan.declared is None:
+    declared = html_body_declared_encoding(content[:1024])
+    if declared is None:
         return _decode_text(response, content)
-    try:
-        name = codecs.lookup(scan.declared).name
-        # A UTF-16/32 declaration in an ASCII-compatible document can't be true, so it's read as UTF-8.
-        if name.startswith(("utf-16", "utf-32")):
-            name = "utf-8"
-        if name in ("idna", "punycode", "unicode-escape", "raw-unicode-escape"):
-            return _decode_text(response, content)
-        # A declaration found in ASCII bytes is only believable for an ASCII-compatible encoding.
-        probe = b"\t\n\r" + bytes(range(0x20, 0x7F))
-        if probe.decode(name) != probe.decode("ascii"):
-            return _decode_text(response, content)
-        return content.decode(name, errors="replace")
-    except (LookupError, ValueError):
-        return _decode_text(response, content)
+    return content.decode(declared, errors="replace")
 
 
 def _is_markdown(content_type: str) -> bool:
@@ -333,50 +199,33 @@ def _is_html(text: str, content_type: str) -> bool:
 # --- HTML to markdown ---------------------------------------------------------------------------------------------
 
 
-def _absolute_links(html: str, url: str) -> str:
-    """``html`` with every link and image address made absolute, so the model can fetch and cite them as they are.
+def _html_to_markdown(html: str, url: str) -> tuple[str, str]:
+    """The page's main content as markdown ("" when there is none) and its title ("" when it has none).
 
-    Resolved against the page's ``<base href>`` when it has one, else ``url`` (the final URL, after redirects). A link
-    to a section of the same page (``#...``) is left as it is.
+    Readability.js when Node.js can run it (links made absolute against ``url``, the page's final URL; hidden
+    server-rendered content recovered), else readabilipy's pure-Python extractor.
     """
-    soup = BeautifulSoup(html, "html.parser")
-    base = soup.find("base", href=True)
-    if isinstance(base, Tag):
-        url = urljoin(url, str(base["href"]))
-    for tag in soup.find_all(["a", "img"]):
-        attribute = "href" if tag.name == "a" else "src"
-        value = str(tag.get(attribute, "")).strip()
-        if value and not value.startswith("#"):
-            tag[attribute] = urljoin(url, value)
-    return str(soup)
-
-
-def _html_to_markdown(html: str) -> str:
-    """The page's main content as markdown, or "" when there is none.
-
-    Readability.js when Node.js can run it (with hidden server-rendered content recovered), else readabilipy's
-    pure-Python extractor.
-    """
-    article = extract_article(html)
+    article = extract_article(html, url)
     if article is not None:
-        article = _recover_hidden_content(html, article)
+        content, title = article
+        content = _recover_hidden_content(html, url, content)
     else:
-        article = _readabilipy_content(html)
-    if not article:
-        return ""
-    content = markdownify.markdownify(article, heading_style=markdownify.ATX)
+        content, title = _readabilipy_article(html)
+    if not content:
+        return "", title
+    markdown = markdownify.markdownify(content, heading_style=markdownify.ATX)
     # The pure-Python extractor returns "<div></div>" for an empty page, which converts to whitespace.
-    return content if content.strip() else ""
+    return (markdown if markdown.strip() else ""), title
 
 
-def _readabilipy_content(html: str) -> str:
-    """readabilipy's pure-Python simplified HTML, or "" when it has none."""
+def _readabilipy_article(html: str) -> tuple[str, str]:
+    """readabilipy's pure-Python simplified HTML and title ("" for either it has none of)."""
     try:
         result = readabilipy.simple_json.simple_json_from_html_string(html, use_readability=False)
     except IndexError:
         # beautifulsoup4 >= 4.13 raises here on a page that simplifies to nothing (an SPA shell, an empty body).
-        return ""
-    return result["content"] or ""
+        return "", ""
+    return result["content"] or "", result["title"] or ""
 
 
 def _hiding_declaration(declaration: str) -> bool:
@@ -409,7 +258,7 @@ def _text_length(html: Tag) -> int:
     return len(" ".join(html.get_text(" ").split()))
 
 
-def _recover_hidden_content(html: str, content: str) -> str:
+def _recover_hidden_content(html: str, url: str, content: str) -> str:
     """Re-extract a page whose content Readability.js dropped as hidden.
 
     Progressive server-side rendering sends a visible loading shell, then the real page in a container hidden until
@@ -433,10 +282,10 @@ def _recover_hidden_content(html: str, content: str) -> str:
         del tag["hidden"]
         del tag["aria-hidden"]
         tag["style"] = ";".join(d for d in str(tag.get("style", "")).split(";") if not _hiding_declaration(d))
-    recovered = extract_article(str(soup))
+    recovered = extract_article(str(soup), url)
     # None: the second run failed, so the first result stands.
-    if recovered is not None and _text_length(BeautifulSoup(recovered, "html.parser")) > extracted:
-        return recovered
+    if recovered is not None and _text_length(BeautifulSoup(recovered[0], "html.parser")) > extracted:
+        return recovered[0]
     return content
 
 
@@ -454,176 +303,80 @@ def _normalized(text: str) -> str:
     return f" {' '.join(words)} " if words else ""
 
 
-def _starts_tag(char: str) -> bool:
-    return char.isascii() and (char.isalpha() or char in "/!?")
+def _with_title(content: str, title: str) -> str:
+    """``content`` with ``title`` as a ``#`` heading on top, unless its first non-empty line already contains it.
 
-
-def _visible(line: str) -> str:
-    """The text a reader sees on one markdown line: link destinations and HTML tags dropped, code spans kept.
-
-    One pass, so a long line with an unterminated ``](``, ``<`` or backtick costs linear time.
+    Readability.js drops an article heading that repeats the page title, so without this a page can come back without
+    the line that says what it is.
     """
-    out: list[str] = []
-    missing: set[str] = set()
-    i, end = 0, len(line)
-    while i < end:
-        if line[i] == "\\" and i + 1 < end:
-            out.append(line[i + 1])
-            i += 2
-            continue
-        for opener, closer, keep in (("`", "`", True), ("<", ">", False), ("](", ")", False)):
-            if closer in missing or not line.startswith(opener, i):
-                continue
-            if opener == "<" and not _starts_tag(line[i + 1 : i + 2]):
-                continue
-            j = line.find(closer, i + len(opener))
-            if j == -1:
-                missing.add(closer)
-                continue
-            out.append(line[i + len(opener) : j] if keep else " ")
-            i = j + 1
-            break
-        else:
-            out.append(line[i])
-            i += 1
-    return "".join(out)
-
-
-def _title_text(candidate: str) -> str:
-    # A trailing "¶" is a permalink that isn't marked up as one.
-    return " ".join(candidate.split()).rstrip("¶").strip()
-
-
-def _page_title(html: str) -> str | None:
-    """The page's title, or None: ``og:title``; the first ``<h1>`` when ``<title>`` holds it (``<title>`` then only
-    adds the site name); ``<title>``; the first ``<h1>``."""
-    soup = BeautifulSoup(html, "html.parser")
-    og = soup.find("meta", attrs={"property": "og:title"})
-    og_title = _title_text(str(og.get("content", ""))) if isinstance(og, Tag) else ""
-    title = _title_text(soup.title.get_text(" ")) if soup.title else ""
-    h1 = soup.find("h1")
-    heading = ""
-    if isinstance(h1, Tag):
-        # Sphinx appends a permalink anchor to each heading.
-        for link in h1.find_all("a", class_="headerlink"):
-            link.decompose()
-        heading = _title_text(h1.get_text(" "))
-    heading_in_title = bool(_normalized(heading)) and _normalized(heading) in _normalized(title)
-    if og_title:
-        return og_title
-    if heading_in_title:
-        return heading
-    return title or heading or None
-
-
-def _opens_with_title(content: str, title: str) -> bool:
-    """Whether the markdown's first non-empty line already carries the title (the whole title, or a heading the title
-    holds)."""
+    title = " ".join(title.split())
     first = next((line for line in content.splitlines() if line.strip()), "")
-    line, wanted = _normalized(_visible(first)), _normalized(title)
-    if not line or not wanted:
-        return False
-    if wanted in line:
-        return True
-    return first.lstrip().startswith("#") and line in wanted
-
-
-def _with_page_title(html: str, content: str) -> str:
-    """``content`` with the page's title as a ``#`` heading on top, unless it already opens with it.
-
-    Readability.js drops an article heading that repeats the document title, so without this a page can come back
-    without the line that says what it is.
-    """
-    title = _page_title(html)
-    if title is None or _opens_with_title(content, title):
+    if not _normalized(title) or _normalized(title) in _normalized(first):
         return content
     heading = _MARKDOWN_SPECIAL.sub(r"\\\1", title)
     return f"# {heading}\n\n{content.lstrip()}"
 
 
 # --- Readability.js under Node.js ---------------------------------------------------------------------------------
-# Runs readabilipy's ExtractArticle.js in a subprocess under a timeout, killing the whole process tree on timeout.
-# readabilipy ships only its package.json, so the JavaScript dependencies are installed with npm on first use (once
-# per process, into readabilipy's own javascript directory). Any failure returns None and the caller falls back to
-# the pure-Python extractor.
+# readabilipy ships Readability.js's package.json; its dependencies are installed with npm on first use (once per
+# process, into readabilipy's javascript directory). Any failure returns None and the caller falls back to the
+# pure-Python extractor.
 
 EXTRACT_TIMEOUT_SECONDS = 30.0
 INSTALL_TIMEOUT_SECONDS = 120.0
-VERSION_TIMEOUT_SECONDS = 10.0
-KILL_TIMEOUT_SECONDS = 5.0
-MIN_NODE_MAJOR = 14
-JS_DEPENDENCIES = ("@mozilla/readability", "jsdom", "minimist")
+JS_DEPENDENCIES = ("@mozilla/readability", "jsdom")
+
+# Reads the page on stdin and writes Readability's article as JSON (null when it finds none). Given the page's URL,
+# jsdom resolves relative links and images against it (or the page's <base href>) and Readability makes them absolute.
+# Run with `node -e` from the javascript directory, so require() finds its node_modules.
+_READABILITY_JS = """
+const { JSDOM } = require("jsdom");
+const { Readability } = require("@mozilla/readability");
+let html = "";
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (chunk) => { html += chunk; });
+process.stdin.on("end", () => {
+  const dom = new JSDOM(html, { url: process.argv[1] });
+  process.stdout.write(JSON.stringify(new Readability(dom.window.document).parse()));
+});
+"""
 
 _probe_lock = threading.Lock()
-_probed = False
-_node: str | None = None
 
 
 def _javascript_dir() -> Path:
-    """readabilipy's javascript directory: ExtractArticle.js and node_modules."""
+    """readabilipy's javascript directory, where Readability.js's node_modules are installed."""
     return Path(readabilipy.__file__).parent / "javascript"
 
 
-def _kill_tree(proc: subprocess.Popen[str]) -> None:
-    """Kill ``proc`` and everything it started (npm runs node; npm.cmd runs cmd)."""
-    if sys.platform == "win32":
-        try:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                check=False,
-                timeout=KILL_TIMEOUT_SECONDS,
-            )
-        except (OSError, subprocess.SubprocessError):
-            # The direct child is still killed below.
-            pass
-    else:
-        try:
-            # start_new_session made the child a process-group leader.
-            os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-    proc.kill()
+def _run(
+    argv: list[str], timeout: float, cwd: Path, stdin: str = "", capture: bool = True
+) -> subprocess.CompletedProcess[str] | None:
+    """Run ``argv`` with ``stdin`` as its input, or None if it couldn't start or didn't finish within ``timeout``
+    seconds (it's killed then).
 
-
-def _run(argv: list[str], timeout: float, cwd: Path | None = None) -> subprocess.CompletedProcess[str] | None:
-    """Run ``argv``, or None if it couldn't start or didn't finish within ``timeout`` seconds (it's killed then)."""
+    A timeout kills ``argv[0]`` only. When it started children of its own that are still running (npm.cmd runs cmd,
+    which runs node), they'd hold captured output open and the call would never return, so run such a command with
+    ``capture=False``.
+    """
+    output = subprocess.PIPE if capture else subprocess.DEVNULL
     try:
-        proc = subprocess.Popen(
+        return subprocess.run(
             argv,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+            input=stdin,
+            stdout=output,
+            stderr=output,
             text=True,
             encoding="utf-8",
             errors="replace",
-            # POSIX only: its own process group, so a timeout can kill what it starts as well.
-            start_new_session=True,
+            cwd=cwd,
+            timeout=timeout,
         )
     except OSError as e:
         log.warning("could not start %s: %s", argv[0], e)
-        return None
-    try:
-        stdout, stderr = proc.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
-        _kill_tree(proc)
-        # Reap the child without draining its pipes: a descendant that survived the kill can hold them open forever.
-        try:
-            proc.wait(timeout=KILL_TIMEOUT_SECONDS)
-        except subprocess.TimeoutExpired:
-            pass
         log.warning("%s did not finish within %g s and was killed", Path(argv[0]).name, timeout)
-        return None
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
-
-
-def _node_major(version: str) -> int | None:
-    """The major version in ``node -v`` output (``v24.1.0``), or None."""
-    head = version.strip().lstrip("v").split(".", 1)[0]
-    return int(head) if head.isdigit() else None
+    return None
 
 
 def _dependencies_installed(jsdir: Path) -> bool:
@@ -637,73 +390,73 @@ def _install_dependencies(jsdir: Path) -> bool:
         log.warning("npm was not found on PATH, so Readability.js can't be installed; using the pure-Python extractor")
         return False
     log.warning("installing Readability.js's dependencies with npm in %s (first use)", jsdir)
-    done = _run([npm, "install", "--no-audit", "--no-fund"], timeout=INSTALL_TIMEOUT_SECONDS, cwd=jsdir)
+    done = _run([npm, "install", "--no-audit", "--no-fund"], timeout=INSTALL_TIMEOUT_SECONDS, cwd=jsdir, capture=False)
     if done is None:
         return False
     if done.returncode != 0 or not _dependencies_installed(jsdir):
-        log.warning("npm install failed (exit %s); using the pure-Python extractor:\n%s", done.returncode, done.stderr)
+        log.warning(
+            "npm install failed (exit %s); using the pure-Python extractor. Run `npm install` in %s to see why.",
+            done.returncode,
+            jsdir,
+        )
         return False
     return True
 
 
 def _find_node() -> str | None:
-    """A Node.js ready to run ExtractArticle.js, installing its dependencies if they're missing, or None."""
-    node = shutil.which("node")
-    if node is None:
+    """A Node.js ready to run Readability.js, installing its dependencies if they're missing, or None."""
+    launcher = shutil.which("node")
+    if launcher is None:
         log.warning("Node.js was not found on PATH; using the pure-Python extractor")
         return None
-    done = _run([node, "-v"], timeout=VERSION_TIMEOUT_SECONDS)
-    major = _node_major(done.stdout) if done and done.returncode == 0 else None
-    if major is None or major < MIN_NODE_MAJOR:
-        log.warning("Node.js >= %d is needed for Readability.js; using the pure-Python extractor", MIN_NODE_MAJOR)
-        return None
     jsdir = _javascript_dir()
+    # The node on PATH can be a version manager's launcher (nvm on Windows) that runs the real node.exe as a child,
+    # which a timeout wouldn't kill. Asking node for its own path skips the launcher.
+    done = _run([launcher, "-p", "process.execPath"], timeout=EXTRACT_TIMEOUT_SECONDS, cwd=jsdir)
+    if done is None or done.returncode != 0:
+        log.warning("%s didn't report its path; using the pure-Python extractor", launcher)
+        return None
     if not _dependencies_installed(jsdir) and not _install_dependencies(jsdir):
         return None
-    return node
+    return done.stdout.strip()
+
+
+@functools.cache
+def _probe() -> str | None:
+    """``_find_node``'s result, kept for the process; a failed probe isn't retried."""
+    return _find_node()
 
 
 def node_path() -> str | None:
-    """The Node.js to run Readability.js with, or None for pure Python. Probed once per process, under a lock, so
-    concurrent first calls run one npm install between them; a failed probe isn't retried."""
-    global _probed, _node
+    """The Node.js to run Readability.js with, or None for pure Python. Probed once per process; the lock makes
+    concurrent first calls wait for one probe (and one npm install), which ``functools.cache`` alone doesn't."""
     with _probe_lock:
-        if not _probed:
-            _node = _find_node()
-            _probed = True
-        return _node
+        return _probe()
 
 
-def extract_article(html: str) -> str | None:
-    """Readability.js's article HTML for ``html`` ("" when it finds none), or None when it's unavailable or failed."""
+def extract_article(html: str, url: str) -> tuple[str, str] | None:
+    """Readability.js's article HTML and title for ``html`` served from ``url`` ("" for either it finds none of), or
+    None when it's unavailable or failed."""
     node = node_path()
     if node is None:
         return None
-    jsdir = _javascript_dir()
-    with tempfile.TemporaryDirectory(prefix="research-toolkit-fetch-", ignore_cleanup_errors=True) as tmp:
-        page = Path(tmp, "page.html")
-        result = Path(tmp, "article.json")
-        page.write_text(html, encoding="utf-8")
-        done = _run(
-            [node, str(jsdir / "ExtractArticle.js"), "-i", str(page), "-o", str(result)],
-            timeout=EXTRACT_TIMEOUT_SECONDS,
-            cwd=jsdir,
+    done = _run([node, "-e", _READABILITY_JS, url], timeout=EXTRACT_TIMEOUT_SECONDS, cwd=_javascript_dir(), stdin=html)
+    if done is None:
+        log.warning("Readability.js was stopped; using the pure-Python extractor for this page")
+        return None
+    if done.returncode != 0:
+        log.warning(
+            "Readability.js failed (exit %s); using the pure-Python extractor for this page:\n%s",
+            done.returncode,
+            done.stderr,
         )
-        if done is None:
-            log.warning("Readability.js was stopped; using the pure-Python extractor for this page")
-            return None
-        if done.returncode != 0 or not result.is_file():
-            log.warning(
-                "Readability.js failed (exit %s); using the pure-Python extractor for this page:\n%s",
-                done.returncode,
-                done.stderr,
-            )
-            return None
-        try:
-            article = json.loads(result.read_text(encoding="utf-8"))
-        except ValueError:
-            log.warning("Readability.js wrote unreadable output; using the pure-Python extractor for this page")
-            return None
+        return None
+    try:
+        article = json.loads(done.stdout)
+    except ValueError:
+        log.warning("Readability.js wrote unreadable output; using the pure-Python extractor for this page")
+        return None
     # Readability.parse() returns null for a page with no article.
-    content = article.get("content") if isinstance(article, dict) else None
-    return content if isinstance(content, str) else ""
+    if not isinstance(article, dict):
+        return "", ""
+    return article.get("content") or "", article.get("title") or ""
