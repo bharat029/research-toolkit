@@ -2,6 +2,7 @@ from langchain.agents import create_agent
 from langchain_llama_cpp import ChatLlama
 from langgraph.graph.state import CompiledStateGraph
 from pydantic import BaseModel, Field
+from research_toolkit.scratchpad import FolderScratchpad, LongResultMiddleware, Scratchpad
 from research_toolkit.tools import (
     extract_page,
     list_daily_papers,
@@ -47,12 +48,21 @@ Tasks:
 """
 
 
-def create_research_agent(model: str = "gemma", thinking: bool = True) -> CompiledStateGraph:
+def create_research_agent(
+    model: str = "groot-fan", thinking: bool = True, scratchpad: Scratchpad | None = None
+) -> CompiledStateGraph:
     llm = ChatLlama(
         model=model,
         # temperature=1.25,
         # max_tokens=10_240,
         chat_template_kwargs={"enable_thinking": thinking},
+    )
+    # Same entry as the agent, so extraction doesn't swap models and lose the agent's prompt cache.
+    extractor = ChatLlama(model=model, max_tokens=10_240, chat_template_kwargs={"enable_thinking": False})
+    long_results = LongResultMiddleware(
+        scratchpad=scratchpad or FolderScratchpad(),
+        extractor=extractor,
+        tool_names=["extract_page", "list_models", "list_papers", "list_daily_papers"],
     )
 
     return create_agent(
@@ -68,5 +78,6 @@ def create_research_agent(model: str = "gemma", thinking: bool = True) -> Compil
             list_daily_papers,
             paper_info,
         ],
+        middleware=[long_results],
         name="Research Agent",
     ).with_config(recursion_limit=20)

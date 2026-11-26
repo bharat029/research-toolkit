@@ -3,21 +3,22 @@ from datetime import datetime
 from typing import Literal, Optional
 
 import httpx2
+import requests
 from huggingface_hub import HfApi
 from huggingface_hub import errors as hf_errors
 from langchain.tools import tool
-import requests
-from pydantic import BaseModel, ConfigDict, ValidationError, computed_field, field_validator
-from tavily import TavilyClient
-from tavily.errors import (
-    BadRequestError,
-    ForbiddenError,
-    InvalidAPIKeyError,
-    UsageLimitExceededError,
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    ValidationError,
+    computed_field,
+    field_validator,
 )
-from tavily.errors import TimeoutError as TavilyTimeoutError
-
 from research_toolkit.fetch import FetchError, fetch_page
+from tavily import TavilyClient
+from tavily.errors import BadRequestError, ForbiddenError, InvalidAPIKeyError
+from tavily.errors import TimeoutError as TavilyTimeoutError
+from tavily.errors import UsageLimitExceededError
 
 
 class TavilySearchResult(BaseModel):
@@ -25,7 +26,6 @@ class TavilySearchResult(BaseModel):
     title: str
     content: str
     score: float
-    raw_content: Optional[str]
     id: str
 
 
@@ -35,7 +35,6 @@ def web_search(
     search_depth: Literal["basic", "advanced"] = "basic",
     topic: Optional[Literal["general", "news", "finance"]] = None,
     time_range: Optional[Literal["day", "week", "month", "year"]] = None,
-    include_raw_content: bool = False,
     max_results: int = 10,
 ) -> str:
     """Search the web for information.
@@ -47,11 +46,10 @@ def web_search(
             "advanced": up to 3 excerpts of about 800 characters each, more on topic; costs 2 credits instead of 1.
         topic: "news" for recent news, "finance" for financial sources, "general" otherwise.
         time_range: Only results from the past day, week, month or year.
-        include_raw_content: Also return each page in full, as markdown. Pages can be very long.
         max_results: Maximum number of results to return.
 
     Returns:
-        One entry per result: url, title, content (the excerpts), score (relevance, 0 to 1), raw_content (the full page, or None).
+        One entry per result: url, title, content (the excerpts), score (relevance, 0 to 1).
     """
     tavily_client = TavilyClient()
 
@@ -61,7 +59,6 @@ def web_search(
             search_depth=search_depth,
             topic=topic,  # pyright: ignore[reportArgumentType]  (tavily annotates None defaults without Optional)
             time_range=time_range,  # pyright: ignore[reportArgumentType]  (tavily annotates None defaults without Optional)
-            include_raw_content=include_raw_content,
             max_results=max_results,
         )
     except InvalidAPIKeyError:
@@ -185,17 +182,21 @@ class HubModelDetails(HubModel):
     author: Optional[str]
     last_modified: Optional[datetime]
     gated: bool | str
-    base_model: Optional[str | list[str]]  # from the model card; set on quants and finetunes
-    total_parameters: Optional[int]  # from safetensors or GGUF metadata
+    # from the model card; set on quants and finetunes
+    base_model: Optional[str | list[str]]
+    # from safetensors or GGUF metadata
+    total_parameters: Optional[int]
     gguf_architecture: Optional[str]
     context_length: Optional[int]
     files: list[HubFile]
 
 
 class HubPaper(BaseModel):
-    model_config = ConfigDict(from_attributes=True)  # validate straight from huggingface_hub's PaperInfo
+    # validate straight from huggingface_hub's PaperInfo
+    model_config = ConfigDict(from_attributes=True)
 
-    id: str  # the arXiv id
+    # the arXiv id
+    id: str
     title: str
     authors: list[str]
     published_at: Optional[datetime]
@@ -223,10 +224,14 @@ HUB_ERRORS = (hf_errors.HfHubHTTPError, httpx2.TransportError, ValidationError)
 
 def _hub_error(e: Exception, tool_name: str) -> str:
     """Turn a Hub failure into a message the model can act on."""
-    if isinstance(e, hf_errors.RepositoryNotFoundError):  # anonymously, also what a private repo looks like
+    # anonymously, also what a private repo looks like
+    if isinstance(e, hf_errors.RepositoryNotFoundError):
         message = "No such repo on the Hub (or it's private). Check the id; list_models can find the right one."
-    elif isinstance(e, hf_errors.BadRequestError):  # the server says which argument is wrong
-        reason = " ".join((e.server_message or "").split("\n")[0].replace("*", "").split())
+    # the server says which argument is wrong
+    elif isinstance(e, hf_errors.BadRequestError):
+        reason = " ".join(
+            (e.server_message or "").split("\n")[0].replace("*", "").split()
+        )
         message = f"Invalid arguments: {reason or 'the Hub rejected the request'}. Fix them and call {tool_name} again."
     elif isinstance(e, hf_errors.HfHubHTTPError) and e.response.status_code == 404:
         message = f"Not found on the Hub. Check the id and call {tool_name} again."
@@ -234,7 +239,8 @@ def _hub_error(e: Exception, tool_name: str) -> str:
         message = f"The Hub's rate limit was reached. Don't call {tool_name} again in this run; say so in the answer."
     elif isinstance(e, ValidationError):
         message = f"The Hub returned data in an unexpected format. Carry on without {tool_name} and say so in the answer."
-    else:  # other HTTP statuses (e.g. 5xx), timeouts, connection failures
+    # other HTTP statuses (e.g. 5xx), timeouts, connection failures
+    else:  
         message = (
             "The Hub couldn't be reached or had a server error. Try once more; "
             f"if it fails again, carry on without {tool_name} and say so in the answer."
@@ -249,7 +255,9 @@ def list_models(
     filter: Optional[str] = None,
     pipeline_tag: Optional[str] = None,
     num_parameters: Optional[str] = None,
-    sort: Optional[Literal["created_at", "downloads", "last_modified", "likes", "trending_score"]] = None,
+    sort: Optional[
+        Literal["created_at", "downloads", "last_modified", "likes", "trending_score"]
+    ] = None,
     limit: int = 10,
 ) -> str:
     """Search models on the Hugging Face Hub.
@@ -330,7 +338,9 @@ def model_info(repo_id: str) -> str:
             tags=m.tags or [],
             gated=m.gated if m.gated is not None else False,
             base_model=card.get("base_model"),
-            total_parameters=m.safetensors.total if m.safetensors else gguf.get("total"),
+            total_parameters=(
+                m.safetensors.total if m.safetensors else gguf.get("total")
+            ),
             gguf_architecture=gguf.get("architecture"),
             context_length=gguf.get("context_length"),
             files=[HubFile(name=s.rfilename, size=s.size) for s in m.siblings or []],
@@ -353,7 +363,10 @@ def list_papers(query: str, limit: int = 5) -> str:
         summary (the abstract).
     """
     try:
-        results = [HubPaper.model_validate(p).model_dump(mode="json") for p in HfApi().list_papers(query=query, limit=limit)]
+        results = [
+            HubPaper.model_validate(p).model_dump(mode="json")
+            for p in HfApi().list_papers(query=query, limit=limit)
+        ]
     except HUB_ERRORS as e:
         return _hub_error(e, "list_papers")
     return json.dumps(results, ensure_ascii=False)
@@ -378,7 +391,8 @@ def list_daily_papers(
     """
     try:
         results = [
-            HubPaper.model_validate(p).model_dump(mode="json") for p in HfApi().list_daily_papers(date=date, sort=sort, limit=limit)
+            HubPaper.model_validate(p).model_dump(mode="json")
+            for p in HfApi().list_daily_papers(date=date, sort=sort, limit=limit)
         ]
     except HUB_ERRORS as e:
         return _hub_error(e, "list_daily_papers")
