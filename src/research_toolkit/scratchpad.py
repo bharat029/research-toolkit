@@ -8,9 +8,10 @@ full result, which it can read page by page with `read_tool_result`.
 import json
 import os
 import re
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any
 
 from langchain.agents.middleware import (
     AgentMiddleware,
@@ -50,13 +51,15 @@ If nothing on the page helps, reply with exactly: {NOTHING_RELEVANT}"""
 # --- Backends -----------------------------------------------------------------------------------------------------
 
 
-class Scratchpad(Protocol):
+class Scratchpad(ABC):
     """Where saved results live: one text per (thread, tool call id)."""
 
+    @abstractmethod
     def save(
         self, thread_id: str, tool_call_id: str, text: str, suffix: str
     ) -> None: ...
 
+    @abstractmethod
     def load(self, thread_id: str, tool_call_id: str) -> str | None: ...
 
 
@@ -64,7 +67,7 @@ class Scratchpad(Protocol):
 _SAFE_ID = re.compile(r"[\w-]+")
 
 
-class FolderScratchpad:
+class FolderScratchpad(Scratchpad):
     """Saved results as files: ``<folder>/<thread_id>/<tool_call_id>.<json|md>``."""
 
     def __init__(self, folder: Path = DEFAULT_FOLDER) -> None:
@@ -86,7 +89,7 @@ class FolderScratchpad:
         return found[0].read_text(encoding="utf-8") if found else None
 
 
-class StoreScratchpad:
+class StoreScratchpad(Scratchpad):
     """Saved results in a LangGraph store: namespace ``("scratchpad", thread_id)``, key ``tool_call_id``."""
 
     def __init__(self, store: BaseStore) -> None:
