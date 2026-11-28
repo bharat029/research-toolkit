@@ -1,12 +1,13 @@
+from datetime import date
 from pathlib import Path
 
 from langchain.agents import create_agent
 from langchain_llama_cpp import ChatLlama
 from langgraph.graph.state import CompiledStateGraph
-from pydantic import BaseModel, Field
 from research_toolkit.memory import DEFAULT_FOLDER as DEFAULT_MEMORY_FOLDER
 from research_toolkit.memory import MemoryMiddleware, create_memory_agent
 from research_toolkit.prompts import load_prompt
+from research_toolkit.response import ResearchAgentResponse
 from research_toolkit.scratchpad import (
     FolderScratchpad,
     LongResultMiddleware,
@@ -23,21 +24,6 @@ from research_toolkit.tools import (
 )
 
 
-class ResearchAgentResponse(BaseModel):
-    """Give the final answer and end the research. Call this only when the text your tools returned answers
-    every part of the question. If any part is answered only partly, or the excerpts that cover it are cut off
-    ("[...]"), keep researching first: search again, or read the page with extract_page.
-    """
-
-    response: str = Field(
-        description="The final research response to the user query based on the listed sources only."
-    )
-    sources: list[str] = Field(description="List of sources used in the research.")
-
-
-RESEARCH_AGENT_SYSTEM_PROMPT = load_prompt("research_agent")
-
-
 def create_research_agent(
     model: str = "groot-fan",
     thinking: bool = True,
@@ -52,7 +38,9 @@ def create_research_agent(
     )
     # Same entry as the agent, so extraction doesn't swap models and lose the agent's prompt cache.
     extractor = ChatLlama(
-        model=model, max_tokens=10_240, chat_template_kwargs={"enable_thinking": False}
+        model=model,
+        max_tokens=10_240,
+        chat_template_kwargs={"enable_thinking": False},
     )
     long_results = LongResultMiddleware(
         scratchpad=scratchpad or FolderScratchpad(),
@@ -62,14 +50,20 @@ def create_research_agent(
     # Same entry again, for the memory agent.
     memory_agent = create_memory_agent(
         # Thinking counts towards max_tokens.
-        ChatLlama(model=model, max_tokens=10_240, chat_template_kwargs={"enable_thinking": True}),
+        ChatLlama(
+            model=model,
+            max_tokens=10_240,
+            chat_template_kwargs={"enable_thinking": True},
+        ),
         memory_folder,
     )
     memory = MemoryMiddleware(memory_agent, memory_folder)
 
     return create_agent(
         model=llm,
-        system_prompt=RESEARCH_AGENT_SYSTEM_PROMPT,
+        system_prompt=load_prompt("research_agent").format(
+            today=date.today().isoformat()
+        ),
         response_format=ResearchAgentResponse,
         tools=[
             web_search,
@@ -82,5 +76,5 @@ def create_research_agent(
         ],
         middleware=[long_results, memory],
         name="Research Agent",
-        # 23 steps for the research, plus the memory subagent's two (before_agent, after_agent).
+        # 23 steps for the research, plus MemoryMiddleware's before_agent and after_agent nodes.
     ).with_config(recursion_limit=25)

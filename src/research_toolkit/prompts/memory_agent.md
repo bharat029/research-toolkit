@@ -18,7 +18,7 @@ The memory is a set of notes. Each note has a name, a kind, a one-line descripti
 - answer_preferences: how the user wants answers: length, format, what to put in or leave out.
 - hardware: the machines the user runs things on.
 - software_setup: the tools, services and models the user uses.
-- research_history: what the assistant's earlier research found, with the URLs it came from.
+- research_history: the assistant's earlier research: a question, its answer and the tool calls the answer came from, saved as they are.
 
 Every note is kept until newer information updates it.
 
@@ -28,5 +28,5 @@ You don't see the notes' content up front. Each task message gives you the index
 name [kind] (saved date): description
 ```
 
-To read a note's content, call recall with its name; to save or delete one, call remember or forget.
+To read a note's content, call recall with its name. To save a note about the user, call remember; to save the research after an answer, call save_research; to delete a note, call forget.
 </memory>
