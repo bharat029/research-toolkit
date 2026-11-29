@@ -21,7 +21,8 @@ from langchain.agents.middleware import (
 )
 from langchain.messages import HumanMessage, SystemMessage, ToolMessage
 from langchain.tools import BaseTool, ToolRuntime, tool
-from langchain_core.language_models import BaseChatModel
+from langchain_core.language_models import BaseChatModel, LanguageModelInput
+from langchain_core.runnables import RunnableConfig
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.store.base import BaseStore
 from langgraph.types import Command
@@ -41,7 +42,7 @@ LOOKING_FOR_DESCRIPTION = (
     "user's question copied. Only the passages that match it come back to you."
 )
 NOTHING_RELEVANT = "NOTHING RELEVANT"
-EXTRACTOR_PROMPT = load_prompt("extractor").format(nothing_relevant=NOTHING_RELEVANT)
+EXTRACTOR_PROMPT = load_prompt(name="extractor").format(nothing_relevant=NOTHING_RELEVANT)
 
 
 # --- Backends -----------------------------------------------------------------------------------------------------
@@ -60,7 +61,7 @@ class Scratchpad(ABC):
 
 
 # Ids become file and folder names, so only these characters are let through (no separators, no "..").
-_SAFE_ID = re.compile(r"[\w-]+")
+_SAFE_ID = re.compile(pattern=r"[\w-]+")
 
 
 class FolderScratchpad(Scratchpad):
@@ -93,11 +94,11 @@ class StoreScratchpad(Scratchpad):
 
     def save(self, thread_id: str, tool_call_id: str, text: str, suffix: str) -> None:
         self.store.put(
-            ("scratchpad", thread_id), tool_call_id, {"text": text, "suffix": suffix}
+            namespace=("scratchpad", thread_id), key=tool_call_id, value={"text": text, "suffix": suffix}
         )
 
     def load(self, thread_id: str, tool_call_id: str) -> str | None:
-        item = self.store.get(("scratchpad", thread_id), tool_call_id)
+        item = self.store.get(namespace=("scratchpad", thread_id), key=tool_call_id)
         return item.value["text"] if item else None
 
 
@@ -111,12 +112,12 @@ def estimate_tokens(text: str) -> int:
 def for_saving(text: str) -> tuple[str, str]:
     """``text`` as it's saved and its file suffix: JSON pretty-printed (one value per line), anything else as is."""
     try:
-        data = json.loads(text)
+        data = json.loads(s=text)
     except ValueError:
         return text, "md"
     if not isinstance(data, (dict, list)):
         return text, "md"
-    return json.dumps(data, ensure_ascii=False, indent=1), "json"
+    return json.dumps(obj=data, ensure_ascii=False, indent=1), "json"
 
 
 def split_pages(text: str, page_tokens: int) -> list[str]:
@@ -125,7 +126,7 @@ def split_pages(text: str, page_tokens: int) -> list[str]:
     lines: list[str] = []
     used = 0
     for line in text.splitlines():
-        cost = estimate_tokens(line)
+        cost = estimate_tokens(text=line)
         if lines and used + cost > page_tokens:
             pages.append("\n".join(lines))
             lines, used = [], 0
@@ -135,8 +136,16 @@ def split_pages(text: str, page_tokens: int) -> list[str]:
     return pages
 
 
-def _thread_id(runtime: ToolRuntime) -> str:
-    return str(runtime.config.get("configurable", {}).get("thread_id") or TMP_THREAD)
+def read_page(text: str, page: int, page_tokens: int) -> str:
+    """One page of ``text`` with a ``[page n/N]`` footer, or why there is no such page."""
+    pages = split_pages(text=text, page_tokens=page_tokens)
+    if not 1 <= page <= len(pages):
+        return f"There is no page {page}: this result has pages 1-{len(pages)}."
+    return f"{pages[page - 1]}\n\n[page {page}/{len(pages)}]"
+
+
+def thread_id(config: RunnableConfig) -> str:
+    return str(config.get("configurable", {}).get("thread_id") or TMP_THREAD)
 
 
 # --- Middleware ---------------------------------------------------------------------------------------------------
@@ -169,10 +178,10 @@ class LongResultMiddleware(AgentMiddleware):
         self.extractor = extractor
         self.tool_names = frozenset(tool_names)
         self.threshold_tokens = threshold_tokens or int(
-            os.environ.get("SCRATCHPAD_THRESHOLD_TOKENS", DEFAULT_THRESHOLD_TOKENS)
+            os.environ.get(key="SCRATCHPAD_THRESHOLD_TOKENS", default=DEFAULT_THRESHOLD_TOKENS)
         )
         self.page_tokens = page_tokens or int(
-            os.environ.get("SCRATCHPAD_PAGE_TOKENS", DEFAULT_PAGE_TOKENS)
+            os.environ.get(key="SCRATCHPAD_PAGE_TOKENS", default=DEFAULT_PAGE_TOKENS)
         )
         self.max_concurrency = max_concurrency
         self.tools = [self._read_tool()]
@@ -185,7 +194,7 @@ class LongResultMiddleware(AgentMiddleware):
         """Show the model ``tool_names`` with a required ``looking_for``; the tools themselves ignore it."""
         tools = [
             (
-                _with_looking_for(t)
+                _with_looking_for(tool=t)
                 if isinstance(t, BaseTool) and t.name in self.tool_names
                 else t
             )
@@ -206,20 +215,20 @@ class LongResultMiddleware(AgentMiddleware):
             or result.status == "error"
         ):
             return result
-        if estimate_tokens(str(result.text)) <= self.threshold_tokens:
+        if estimate_tokens(text=str(result.text)) <= self.threshold_tokens:
             return result
-        text, suffix = for_saving(str(result.text))
+        text, suffix = for_saving(text=str(result.text))
         self.scratchpad.save(
-            _thread_id(request.runtime), result.tool_call_id, text, suffix
+            thread_id=thread_id(config=request.runtime.config), tool_call_id=result.tool_call_id, text=text, suffix=suffix
         )
-        pages = split_pages(text, self.page_tokens)
+        pages = split_pages(text=text, page_tokens=self.page_tokens)
         looking_for = str(call["args"].get(LOOKING_FOR, ""))
         args = {k: v for k, v in call["args"].items() if k != LOOKING_FOR}
-        replies = self._extract(call["name"], args, looking_for, pages)
+        replies = self._extract(name=call["name"], args=args, looking_for=looking_for, pages=pages)
         return result.model_copy(
             update={
                 "content": _extracted_result(
-                    call["name"], args, looking_for, result.tool_call_id, replies
+                    name=call["name"], args=args, looking_for=looking_for, tool_call_id=result.tool_call_id, replies=replies
                 )
             }
         )
@@ -232,13 +241,13 @@ class LongResultMiddleware(AgentMiddleware):
         pages: list[str],
     ) -> list[str | None]:
         """One extractor call per page, in parallel; None for a page whose call failed."""
-        prompts = [
+        prompts: list[LanguageModelInput] = [
             [
-                SystemMessage(EXTRACTOR_PROMPT),
+                SystemMessage(content=EXTRACTOR_PROMPT),
                 HumanMessage(
-                    load_prompt("extractor_page").format(
+                    content=load_prompt(name="extractor_page").format(
                         name=name,
-                        args=json.dumps(args, ensure_ascii=False),
+                        args=json.dumps(obj=args, ensure_ascii=False),
                         looking_for=looking_for,
                         number=number,
                         total=len(pages),
@@ -249,7 +258,7 @@ class LongResultMiddleware(AgentMiddleware):
             for number, page in enumerate(pages, 1)
         ]
         replies = self.extractor.batch(
-            prompts,
+            inputs=prompts,
             config={"max_concurrency": self.max_concurrency},
             return_exceptions=True,
         )
@@ -261,7 +270,7 @@ class LongResultMiddleware(AgentMiddleware):
     def _read_tool(self) -> BaseTool:
         scratchpad, page_tokens = self.scratchpad, self.page_tokens
 
-        @tool
+        @tool(parse_docstring=True, error_on_invalid_docstring=True)
         def read_tool_result(tool_call_id: str, page: int, runtime: ToolRuntime) -> str:
             """Read one page of a long tool result that was saved instead of shown in full.
 
@@ -269,20 +278,17 @@ class LongResultMiddleware(AgentMiddleware):
                 tool_call_id: The id the result was saved under, as given with its extracted passages.
                 page: The page to read, from 1.
             """
-            text = scratchpad.load(_thread_id(runtime), tool_call_id)
+            text = scratchpad.load(thread_id=thread_id(config=runtime.config), tool_call_id=tool_call_id)
             if text is None:
                 return f"No saved result has the id {tool_call_id!r}."
-            pages = split_pages(text, page_tokens)
-            if not 1 <= page <= len(pages):
-                return f"There is no page {page}: this result has pages 1-{len(pages)}."
-            return f"{pages[page - 1]}\n\n[page {page}/{len(pages)}]"
+            return read_page(text=text, page=page, page_tokens=page_tokens)
 
         return read_tool_result
 
 
 def _with_looking_for(tool: BaseTool) -> dict[str, Any]:
     """``tool``'s schema as the model sees it, plus a required ``looking_for`` argument."""
-    schema = convert_to_openai_tool(tool)
+    schema = convert_to_openai_tool(tool=tool)
     parameters = schema["function"]["parameters"]
     parameters["properties"][LOOKING_FOR] = {
         "type": "string",
@@ -308,7 +314,7 @@ def _extracted_result(
     ]
     failed = [str(number) for number, reply in enumerate(replies, 1) if reply is None]
     lines = [
-        f"{name}({json.dumps(args, ensure_ascii=False)}) returned a long result ({total} pages), saved under the "
+        f"{name}({json.dumps(obj=args, ensure_ascii=False)}) returned a long result ({total} pages), saved under the "
         f"id {tool_call_id!r}.",
         (
             f"Passages relevant to {looking_for!r}:"

@@ -24,7 +24,7 @@ import readabilipy.simple_json
 from bs4 import BeautifulSoup, Tag
 from w3lib.encoding import html_body_declared_encoding
 
-log = logging.getLogger(__name__)
+log = logging.getLogger(name=__name__)
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36"
@@ -55,16 +55,16 @@ def fetch_page(url: str) -> str:
             status is 400 or higher, the body is over MAX_RESPONSE_BYTES or can't be decoded, or no text could be
             extracted from the HTML.
     """
-    response, body = _get(url)
-    text = _decode_page(response, body)
+    response, body = _get(url=url)
+    text = _decode_page(response=response, content=body)
     content_type = response.headers.get("content-type", "")
-    if _is_markdown(content_type):
+    if _is_markdown(content_type=content_type):
         return text
-    if _is_html(text, content_type):
-        content, title = _html_to_markdown(text, str(response.url))
+    if _is_html(text=text, content_type=content_type):
+        content, title = _html_to_markdown(html=text, url=str(response.url))
         if not content:
             raise FetchError(f"Failed to fetch {url}: no text could be extracted from its HTML")
-        return _with_title(content, title)
+        return _with_title(content=content, title=title)
     declared = content_type or "(not declared)"
     return f"Content type {declared} cannot be simplified to markdown, but here is the raw content:\n{text}"
 
@@ -92,7 +92,7 @@ def _get(url: str) -> tuple[httpx.Response, bytes]:
                 if len(codings) > 1 or (codings and codings[0] not in ("gzip", "deflate")):
                     raise FetchError(f"Failed to fetch {url}: unsupported content encoding {', '.join(codings)}")
                 # Refused before reading anything when the size is declared; otherwise the read stops at the cap.
-                length = _declared_length(response)
+                length = _declared_length(response=response)
                 if length is not None and length > MAX_RESPONSE_BYTES:
                     raise FetchError(f"{too_large} (it declares {length} bytes)")
                 for chunk in response.iter_bytes():
@@ -118,14 +118,14 @@ def _declared_length(response: httpx.Response) -> int | None:
 
 def _resolve_host(host: str) -> list[str]:
     """Every address the OS would hand the connection for ``host`` (IP literals included)."""
-    return [str(info[4][0]) for info in socket.getaddrinfo(host, None)]
+    return [str(info[4][0]) for info in socket.getaddrinfo(host=host, port=None)]
 
 
 def _is_public_address(address: str) -> bool:
     """Whether ``address`` is a public unicast address, by Python's IANA tables (``is_global``, which on 3.13 also
     judges an IPv4-mapped IPv6 address by its IPv4): loopback, private, link-local and the other special ranges, and
     multicast, are refused."""
-    ip = ipaddress.ip_address(address)
+    ip = ipaddress.ip_address(address=address)
     return ip.is_global and not ip.is_multicast
 
 
@@ -139,12 +139,12 @@ def _refuse_private_destination(request: httpx.Request) -> None:
     if not host:
         return
     try:
-        addresses = _resolve_host(host)
+        addresses = _resolve_host(host=host)
     except socket.gaierror:
         # Unresolvable here, so the connection fails on its own.
         return
     for address in addresses:
-        if not _is_public_address(address):
+        if not _is_public_address(address=address):
             raise FetchError(f"Refused to fetch {request.url}: {host} resolves to {address}, which is not a public address")
 
 
@@ -168,10 +168,10 @@ def _decode_page(response: httpx.Response, content: bytes) -> str:
         or media_type not in ("", "text/html", "application/xhtml+xml")
         or content.startswith((codecs.BOM_UTF8, codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE))
     ):
-        return _decode_text(response, content)
-    declared = html_body_declared_encoding(content[:1024])
+        return _decode_text(response=response, content=content)
+    declared = html_body_declared_encoding(html_body_str=content[:1024])
     if declared is None:
-        return _decode_text(response, content)
+        return _decode_text(response=response, content=content)
     return content.decode(declared, errors="replace")
 
 
@@ -192,7 +192,7 @@ def _is_html(text: str, content_type: str) -> bool:
         "<html" in text[:100]
         or "text/html" in content_type
         or "application/xhtml+xml" in content_type
-        or (not content_type and _body_looks_like_html(text))
+        or (not content_type and _body_looks_like_html(text=text))
     )
 
 
@@ -205,15 +205,15 @@ def _html_to_markdown(html: str, url: str) -> tuple[str, str]:
     Readability.js when Node.js can run it (links made absolute against ``url``, the page's final URL; hidden
     server-rendered content recovered), else readabilipy's pure-Python extractor.
     """
-    article = extract_article(html, url)
+    article = extract_article(html=html, url=url)
     if article is not None:
         content, title = article
-        content = _recover_hidden_content(html, url, content)
+        content = _recover_hidden_content(html=html, url=url, content=content)
     else:
-        content, title = _readabilipy_article(html)
+        content, title = _readabilipy_article(html=html)
     if not content:
         return "", title
-    markdown = markdownify.markdownify(content, heading_style=markdownify.ATX)
+    markdown = markdownify.markdownify(html=content, heading_style=markdownify.ATX)
     # The pure-Python extractor returns "<div></div>" for an empty page, which converts to whitespace.
     return (markdown if markdown.strip() else ""), title
 
@@ -221,7 +221,7 @@ def _html_to_markdown(html: str, url: str) -> tuple[str, str]:
 def _readabilipy_article(html: str) -> tuple[str, str]:
     """readabilipy's pure-Python simplified HTML and title ("" for either it has none of)."""
     try:
-        result = readabilipy.simple_json.simple_json_from_html_string(html, use_readability=False)
+        result = readabilipy.simple_json.simple_json_from_html_string(html=html, use_readability=False)
     except IndexError:
         # beautifulsoup4 >= 4.13 raises here on a page that simplifies to nothing (an SPA shell, an empty body).
         return "", ""
@@ -239,7 +239,7 @@ def _is_hidden(tag: Tag) -> bool:
     """Whether Readability.js drops ``tag`` as invisible."""
     if tag.has_attr("hidden") or tag.get("aria-hidden") == "true":
         return True
-    return any(_hiding_declaration(d) for d in str(tag.get("style", "")).split(";"))
+    return any(_hiding_declaration(declaration=d) for d in str(tag.get("style", "")).split(";"))
 
 
 # Hidden page furniture expected to stay hidden (a collapsed menu, a closed dialog).
@@ -265,26 +265,26 @@ def _recover_hidden_content(html: str, url: str, content: str) -> str:
     scripts run. When a hidden element (not page furniture) holds more text than the whole extraction, it's unhidden
     and Readability.js runs again; the second result is kept only if it has more text.
     """
-    extracted = _text_length(BeautifulSoup(content, "html.parser"))
-    soup = BeautifulSoup(html, "html.parser")
+    extracted = _text_length(html=BeautifulSoup(markup=content, features="html.parser"))
+    soup = BeautifulSoup(markup=html, features="html.parser")
     larger = [
         tag
         for tag in soup.find_all(_is_hidden)
         # Outermost only: unhiding a container exposes what it holds.
-        if not any(_is_hidden(parent) for parent in tag.parents)
-        and not _is_page_chrome(tag)
-        and not any(_is_page_chrome(parent) for parent in tag.parents)
-        and _text_length(tag) > extracted
+        if not any(_is_hidden(tag=parent) for parent in tag.parents)
+        and not _is_page_chrome(tag=tag)
+        and not any(_is_page_chrome(tag=parent) for parent in tag.parents)
+        and _text_length(html=tag) > extracted
     ]
     if not larger:
         return content
     for tag in larger:
         del tag["hidden"]
         del tag["aria-hidden"]
-        tag["style"] = ";".join(d for d in str(tag.get("style", "")).split(";") if not _hiding_declaration(d))
-    recovered = extract_article(str(soup), url)
+        tag["style"] = ";".join(d for d in str(tag.get("style", "")).split(";") if not _hiding_declaration(declaration=d))
+    recovered = extract_article(html=str(soup), url=url)
     # None: the second run failed, so the first result stands.
-    if recovered is not None and _text_length(BeautifulSoup(recovered[0], "html.parser")) > extracted:
+    if recovered is not None and _text_length(html=BeautifulSoup(markup=recovered[0], features="html.parser")) > extracted:
         return recovered[0]
     return content
 
@@ -292,9 +292,9 @@ def _recover_hidden_content(html: str, url: str, content: str) -> str:
 # --- The page title -----------------------------------------------------------------------------------------------
 
 # Titles are compared word by word, ignoring case and punctuation, so "Rust" doesn't match "Trust".
-_WORD = re.compile(r"[^\W_]+")
+_WORD = re.compile(pattern=r"[^\W_]+")
 # Characters markdown or inline HTML would interpret in the heading, each escaped with a backslash.
-_MARKDOWN_SPECIAL = re.compile(r"([\\`*_\[\]<>#&|~])")
+_MARKDOWN_SPECIAL = re.compile(pattern=r"([\\`*_\[\]<>#&|~])")
 
 
 def _normalized(text: str) -> str:
@@ -311,7 +311,7 @@ def _with_title(content: str, title: str) -> str:
     """
     title = " ".join(title.split())
     first = next((line for line in content.splitlines() if line.strip()), "")
-    if not _normalized(title) or _normalized(title) in _normalized(first):
+    if not _normalized(text=title) or _normalized(text=title) in _normalized(text=first):
         return content
     heading = _MARKDOWN_SPECIAL.sub(r"\\\1", title)
     return f"# {heading}\n\n{content.lstrip()}"
@@ -385,15 +385,15 @@ def _dependencies_installed(jsdir: Path) -> bool:
 
 def _install_dependencies(jsdir: Path) -> bool:
     """``npm install`` readabilipy's JavaScript dependencies; whether it worked."""
-    npm = shutil.which("npm")
+    npm = shutil.which(cmd="npm")
     if npm is None:
-        log.warning("npm was not found on PATH, so Readability.js can't be installed; using the pure-Python extractor")
+        log.warning(msg="npm was not found on PATH, so Readability.js can't be installed; using the pure-Python extractor")
         return False
     log.warning("installing Readability.js's dependencies with npm in %s (first use)", jsdir)
-    done = _run([npm, "install", "--no-audit", "--no-fund"], timeout=INSTALL_TIMEOUT_SECONDS, cwd=jsdir, capture=False)
+    done = _run(argv=[npm, "install", "--no-audit", "--no-fund"], timeout=INSTALL_TIMEOUT_SECONDS, cwd=jsdir, capture=False)
     if done is None:
         return False
-    if done.returncode != 0 or not _dependencies_installed(jsdir):
+    if done.returncode != 0 or not _dependencies_installed(jsdir=jsdir):
         log.warning(
             "npm install failed (exit %s); using the pure-Python extractor. Run `npm install` in %s to see why.",
             done.returncode,
@@ -405,18 +405,18 @@ def _install_dependencies(jsdir: Path) -> bool:
 
 def _find_node() -> str | None:
     """A Node.js ready to run Readability.js, installing its dependencies if they're missing, or None."""
-    launcher = shutil.which("node")
+    launcher = shutil.which(cmd="node")
     if launcher is None:
-        log.warning("Node.js was not found on PATH; using the pure-Python extractor")
+        log.warning(msg="Node.js was not found on PATH; using the pure-Python extractor")
         return None
     jsdir = _javascript_dir()
     # The node on PATH can be a version manager's launcher (nvm on Windows) that runs the real node.exe as a child,
     # which a timeout wouldn't kill. Asking node for its own path skips the launcher.
-    done = _run([launcher, "-p", "process.execPath"], timeout=EXTRACT_TIMEOUT_SECONDS, cwd=jsdir)
+    done = _run(argv=[launcher, "-p", "process.execPath"], timeout=EXTRACT_TIMEOUT_SECONDS, cwd=jsdir)
     if done is None or done.returncode != 0:
         log.warning("%s didn't report its path; using the pure-Python extractor", launcher)
         return None
-    if not _dependencies_installed(jsdir) and not _install_dependencies(jsdir):
+    if not _dependencies_installed(jsdir=jsdir) and not _install_dependencies(jsdir=jsdir):
         return None
     return done.stdout.strip()
 
@@ -440,9 +440,9 @@ def extract_article(html: str, url: str) -> tuple[str, str] | None:
     node = node_path()
     if node is None:
         return None
-    done = _run([node, "-e", _READABILITY_JS, url], timeout=EXTRACT_TIMEOUT_SECONDS, cwd=_javascript_dir(), stdin=html)
+    done = _run(argv=[node, "-e", _READABILITY_JS, url], timeout=EXTRACT_TIMEOUT_SECONDS, cwd=_javascript_dir(), stdin=html)
     if done is None:
-        log.warning("Readability.js was stopped; using the pure-Python extractor for this page")
+        log.warning(msg="Readability.js was stopped; using the pure-Python extractor for this page")
         return None
     if done.returncode != 0:
         log.warning(
@@ -452,9 +452,9 @@ def extract_article(html: str, url: str) -> tuple[str, str] | None:
         )
         return None
     try:
-        article = json.loads(done.stdout)
+        article = json.loads(s=done.stdout)
     except ValueError:
-        log.warning("Readability.js wrote unreadable output; using the pure-Python extractor for this page")
+        log.warning(msg="Readability.js wrote unreadable output; using the pure-Python extractor for this page")
         return None
     # Readability.parse() returns null for a page with no article.
     if not isinstance(article, dict):

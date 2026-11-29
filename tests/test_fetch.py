@@ -56,14 +56,14 @@ class FakeWeb:
         self.requests.append(request)
         responder = self.routes.get(str(request.url))
         if responder is None:
-            response = httpx.Response(404, content=b"no route in FakeWeb")
+            response = httpx.Response(status_code=404, content=b"no route in FakeWeb")
         elif isinstance(responder, httpx.Response):
             response = responder
         else:
             response = responder(request)
         # Served unread, as from the network: a fresh response over the same stream holds the bytes as given.
         return httpx.Response(
-            response.status_code, headers=response.headers, stream=response.stream, extensions=response.extensions
+            status_code=response.status_code, headers=response.headers, stream=response.stream, extensions=response.extensions
         )
 
     def urls(self) -> list[str]:
@@ -72,7 +72,7 @@ class FakeWeb:
     def resolve(self, host: str) -> list[str]:
         self.lookups.append(host)
         try:
-            return [str(ipaddress.ip_address(host))]
+            return [str(ipaddress.ip_address(address=host))]
         except ValueError:
             pass
         addresses = self.dns.get(host, [PUBLIC_IP])
@@ -87,10 +87,10 @@ def web(monkeypatch: pytest.MonkeyPatch) -> FakeWeb:
     real_client = httpx.Client
 
     def factory(**kwargs: Any) -> httpx.Client:
-        return real_client(transport=httpx.MockTransport(fake.handle), **kwargs)
+        return real_client(transport=httpx.MockTransport(handler=fake.handle), **kwargs)
 
-    monkeypatch.setattr(fetch.httpx, "Client", factory)
-    monkeypatch.setattr(fetch, "_resolve_host", fake.resolve)
+    monkeypatch.setattr(target=fetch.httpx, name="Client", value=factory)
+    monkeypatch.setattr(target=fetch, name="_resolve_host", value=fake.resolve)
     return fake
 
 
@@ -98,26 +98,26 @@ def web(monkeypatch: pytest.MonkeyPatch) -> FakeWeb:
 def node_readability() -> None:
     """Require the Readability.js path: the two extractors produce different markdown."""
     if fetch.node_path() is None:
-        pytest.fail("Node.js (and npm, or readabilipy's installed JavaScript) must be on PATH")
+        pytest.fail(reason="Node.js (and npm, or readabilipy's installed JavaScript) must be on PATH")
 
 
 @pytest.fixture
 def python_readability(monkeypatch: pytest.MonkeyPatch) -> None:
     """Force the pure-Python fallback, as when Node.js can't run Readability.js."""
-    monkeypatch.setattr(fetch, "node_path", lambda: None)
+    monkeypatch.setattr(target=fetch, name="node_path", value=lambda: None)
 
 
 def plain(body: str, status: int = 200) -> httpx.Response:
-    return httpx.Response(status, content=body.encode(), headers={"content-type": "text/plain"})
+    return httpx.Response(status_code=status, content=body.encode(), headers={"content-type": "text/plain"})
 
 
 def html(body: str) -> httpx.Response:
-    return httpx.Response(200, content=body.encode(), headers={"content-type": "text/html"})
+    return httpx.Response(status_code=200, content=body.encode(), headers={"content-type": "text/html"})
 
 
 def fetch_error(url: str = PAGE) -> str:
-    with pytest.raises(FetchError) as caught:
-        fetch_page(url)
+    with pytest.raises(expected_exception=FetchError) as caught:
+        fetch_page(url=url)
     return str(caught.value)
 
 
@@ -125,8 +125,8 @@ def fetch_error(url: str = PAGE) -> str:
 
 
 def test_request_headers(web: FakeWeb) -> None:
-    web.add(PAGE, plain("ok"))
-    fetch_page(PAGE)
+    web.add(url=PAGE, response=plain(body="ok"))
+    fetch_page(url=PAGE)
     [request] = web.requests
     assert request.headers["user-agent"] == fetch.USER_AGENT
     assert request.headers["user-agent"].startswith("Mozilla/5.0 ")
@@ -135,9 +135,9 @@ def test_request_headers(web: FakeWeb) -> None:
 
 
 def test_timeout_reaches_every_redirect_hop(web: FakeWeb) -> None:
-    web.add(PAGE, httpx.Response(302, headers={"location": "https://example.com/b"}))
-    web.add("https://example.com/b", plain("ok"))
-    assert fetch_page(PAGE) == f"{RAW_PLAIN}ok"
+    web.add(url=PAGE, response=httpx.Response(status_code=302, headers={"location": "https://example.com/b"}))
+    web.add(url="https://example.com/b", response=plain(body="ok"))
+    assert fetch_page(url=PAGE) == f"{RAW_PLAIN}ok"
     assert [r.extensions["timeout"] for r in web.requests] == [
         {"connect": 30.0, "read": 30.0, "write": 30.0, "pool": 30.0}
     ] * 2
@@ -145,31 +145,31 @@ def test_timeout_reaches_every_redirect_hop(web: FakeWeb) -> None:
 
 @pytest.mark.parametrize("status", [400, 404, 500, 503])
 def test_http_error_status(web: FakeWeb, status: int) -> None:
-    web.add(PAGE, plain("nope", status=status))
+    web.add(url=PAGE, response=plain(body="nope", status=status))
     assert fetch_error() == f"Failed to fetch {PAGE}: status code {status}"
 
 
 def test_connection_error(web: FakeWeb) -> None:
     def refuse(request: httpx.Request) -> httpx.Response:
-        raise httpx.ConnectError("connection refused", request=request)
+        raise httpx.ConnectError(message="connection refused", request=request)
 
-    web.add(PAGE, refuse)
+    web.add(url=PAGE, response=refuse)
     assert fetch_error() == f"Failed to fetch {PAGE}: ConnectError('connection refused')"
 
 
 def test_timeout_error(web: FakeWeb) -> None:
     def hang(request: httpx.Request) -> httpx.Response:
-        raise httpx.ReadTimeout("timed out", request=request)
+        raise httpx.ReadTimeout(message="timed out", request=request)
 
-    web.add(PAGE, hang)
+    web.add(url=PAGE, response=hang)
     assert fetch_error() == f"Failed to fetch {PAGE}: timed out after 30 s: ReadTimeout('timed out')"
 
 
 @pytest.mark.parametrize("url", ["not a url", "ftp://example.com/file", "https://"])
 def test_invalid_url(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
     # httpx's real transport, which refuses these before connecting (the mock transport accepts any URL).
-    monkeypatch.setattr(fetch, "_resolve_host", lambda _: [PUBLIC_IP])
-    assert fetch_error(url).startswith(f"Failed to fetch {url}: ")
+    monkeypatch.setattr(target=fetch, name="_resolve_host", value=lambda host: [PUBLIC_IP])
+    assert fetch_error(url=url).startswith(f"Failed to fetch {url}: ")
 
 
 # --- Content handling ---------------------------------------------------------------------------------------------
@@ -177,8 +177,8 @@ def test_invalid_url(monkeypatch: pytest.MonkeyPatch, url: str) -> None:
 
 @pytest.mark.usefixtures("node_readability")
 def test_html_is_extracted_to_markdown(web: FakeWeb) -> None:
-    web.add(PAGE, html(ARTICLE_HTML))
-    text = fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=ARTICLE_HTML))
+    text = fetch_page(url=PAGE)
     assert "[link](https://example.com/x)" in text
     assert "## Sub heading" in text
     assert "<article>" not in text
@@ -196,9 +196,9 @@ and <a href="mailto:a@example.org">mail us</a>. This paragraph has enough words 
 @pytest.mark.usefixtures("node_readability")
 def test_relative_links_are_made_absolute_against_the_final_url(web: FakeWeb) -> None:
     final = "https://docs.example.org/guide/intro.html"
-    web.add(PAGE, httpx.Response(301, headers={"location": final}))
-    web.add(final, html(LINKS_HTML))
-    text = fetch_page(PAGE)
+    web.add(url=PAGE, response=httpx.Response(status_code=301, headers={"location": final}))
+    web.add(url=final, response=html(body=LINKS_HTML))
+    text = fetch_page(url=PAGE)
     assert "[paper](https://docs.example.org/pdf/1)" in text
     assert "[next page](https://docs.example.org/guide/next.html)" in text
     assert "[API](https://docs.example.org/api/)" in text
@@ -210,8 +210,8 @@ def test_relative_links_are_made_absolute_against_the_final_url(web: FakeWeb) ->
 
 @pytest.mark.usefixtures("node_readability")
 def test_base_href_wins_over_the_page_url(web: FakeWeb) -> None:
-    web.add(PAGE, html(LINKS_HTML.replace("<head>", '<head><base href="https://cdn.example.net/v2/">')))
-    text = fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=LINKS_HTML.replace("<head>", '<head><base href="https://cdn.example.net/v2/">')))
+    text = fetch_page(url=PAGE)
     assert "[next page](https://cdn.example.net/v2/next.html)" in text
     assert "![figure](https://cdn.example.net/v2/img/fig.png)" in text
 
@@ -219,10 +219,10 @@ def test_base_href_wins_over_the_page_url(web: FakeWeb) -> None:
 @pytest.mark.usefixtures("node_readability")
 def test_html_tag_in_body_overrides_content_type(web: FakeWeb) -> None:
     web.add(
-        PAGE,
-        httpx.Response(200, content=ARTICLE_HTML.encode(), headers={"content-type": "application/octet-stream"}),
+        url=PAGE,
+        response=httpx.Response(status_code=200, content=ARTICLE_HTML.encode(), headers={"content-type": "application/octet-stream"}),
     )
-    assert "[link](https://example.com/x)" in fetch_page(PAGE)
+    assert "[link](https://example.com/x)" in fetch_page(url=PAGE)
 
 
 ARTICLE_BODY = """<head><title>Test Page</title></head><body>
@@ -237,7 +237,7 @@ with enough words to count as the main content of the page.</p>
 
 
 def headerless(body: str) -> httpx.Response:
-    response = httpx.Response(200, content=body.encode())
+    response = httpx.Response(status_code=200, content=body.encode())
     assert "content-type" not in response.headers
     return response
 
@@ -260,8 +260,8 @@ def assert_simplified(text: str) -> None:
     ],
 )
 def test_html_without_content_type_is_simplified(web: FakeWeb, body: str) -> None:
-    web.add(PAGE, headerless(body))
-    assert_simplified(fetch_page(PAGE))
+    web.add(url=PAGE, response=headerless(body=body))
+    assert_simplified(text=fetch_page(url=PAGE))
 
 
 @pytest.mark.usefixtures("node_readability")
@@ -270,8 +270,8 @@ def test_html_without_content_type_is_simplified(web: FakeWeb, body: str) -> Non
 )
 def test_html_media_types_are_simplified(web: FakeWeb, content_type: str) -> None:
     # The body carries no "<html" tag, so only the header can make it HTML.
-    web.add(PAGE, httpx.Response(200, content=ARTICLE_BODY.encode(), headers={"content-type": content_type}))
-    assert_simplified(fetch_page(PAGE))
+    web.add(url=PAGE, response=httpx.Response(status_code=200, content=ARTICLE_BODY.encode(), headers={"content-type": content_type}))
+    assert_simplified(text=fetch_page(url=PAGE))
 
 
 @pytest.mark.parametrize(
@@ -286,24 +286,24 @@ def test_html_media_types_are_simplified(web: FakeWeb, content_type: str) -> Non
     ids=["json-object", "json-array", "plain-text", "csv", "empty"],
 )
 def test_non_html_without_content_type_is_returned_raw(web: FakeWeb, body: str) -> None:
-    web.add(PAGE, headerless(body))
-    assert fetch_page(PAGE) == (
+    web.add(url=PAGE, response=headerless(body=body))
+    assert fetch_page(url=PAGE) == (
         f"Content type (not declared) cannot be simplified to markdown, but here is the raw content:\n{body}"
     )
 
 
 def test_non_html_is_returned_raw_with_its_type(web: FakeWeb) -> None:
     body = '{"key": "value"}'
-    web.add(PAGE, httpx.Response(200, content=body.encode(), headers={"content-type": "application/json"}))
-    assert fetch_page(PAGE) == (
+    web.add(url=PAGE, response=httpx.Response(status_code=200, content=body.encode(), headers={"content-type": "application/json"}))
+    assert fetch_page(url=PAGE) == (
         f"Content type application/json cannot be simplified to markdown, but here is the raw content:\n{body}"
     )
 
 
 def test_doctype_alone_does_not_override_a_declared_content_type(web: FakeWeb) -> None:
     body = f"<!doctype html>{ARTICLE_BODY}"
-    web.add(PAGE, plain(body))
-    assert fetch_page(PAGE) == f"{RAW_PLAIN}{body}"
+    web.add(url=PAGE, response=plain(body=body))
+    assert fetch_page(url=PAGE) == f"{RAW_PLAIN}{body}"
 
 
 @pytest.mark.parametrize(
@@ -318,7 +318,7 @@ def test_doctype_alone_does_not_override_a_declared_content_type(web: FakeWeb) -
     ],
 )
 def test_body_looks_like_html(body: str, expected: bool) -> None:
-    assert fetch._body_looks_like_html(body) is expected
+    assert fetch._body_looks_like_html(text=body) is expected
 
 
 # --- Markdown negotiation -----------------------------------------------------------------------------------------
@@ -329,14 +329,14 @@ MARKDOWN = "# Title\n\nUse an `<html>` tag at the top.\n\n- one\n- two\n"
 
 @pytest.mark.parametrize("content_type", ["text/markdown", "text/markdown; charset=utf-8", "Text/Markdown"])
 def test_markdown_is_returned_as_is(web: FakeWeb, content_type: str) -> None:
-    web.add(PAGE, httpx.Response(200, content=MARKDOWN.encode(), headers={"content-type": content_type}))
-    assert fetch_page(PAGE) == MARKDOWN
+    web.add(url=PAGE, response=httpx.Response(status_code=200, content=MARKDOWN.encode(), headers={"content-type": content_type}))
+    assert fetch_page(url=PAGE) == MARKDOWN
 
 
 @pytest.mark.usefixtures("python_readability")
 def test_html_from_a_site_that_ignores_accept_is_simplified(web: FakeWeb) -> None:
-    web.add(PAGE, html(ARTICLE_HTML))
-    text = fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=ARTICLE_HTML))
+    text = fetch_page(url=PAGE)
     assert "cannot be simplified" not in text
     assert "<article>" not in text
     assert "Hello World" in text
@@ -354,7 +354,7 @@ def test_html_from_a_site_that_ignores_accept_is_simplified(web: FakeWeb) -> Non
     ],
 )
 def test_is_markdown(content_type: str, expected: bool) -> None:
-    assert fetch._is_markdown(content_type) is expected
+    assert fetch._is_markdown(content_type=content_type) is expected
 
 
 # --- Extractors ---------------------------------------------------------------------------------------------------
@@ -362,15 +362,15 @@ def test_is_markdown(content_type: str, expected: bool) -> None:
 
 @pytest.mark.usefixtures("node_readability")
 def test_html_that_cannot_be_simplified(web: FakeWeb) -> None:
-    web.add(PAGE, html("<html><head><title>Shell</title></head><body></body></html>"))
+    web.add(url=PAGE, response=html(body="<html><head><title>Shell</title></head><body></body></html>"))
     assert fetch_error() == NOT_SIMPLIFIED
 
 
 @pytest.mark.usefixtures("python_readability")
 def test_html_falls_back_to_pure_python(web: FakeWeb) -> None:
     # Headings survive but link targets are dropped.
-    web.add(PAGE, html(ARTICLE_HTML))
-    text = fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=ARTICLE_HTML))
+    text = fetch_page(url=PAGE)
     assert "## Sub heading" in text
     assert "This is a link in a test paragraph" in text
     assert "https://example.com/x" not in text
@@ -379,7 +379,7 @@ def test_html_falls_back_to_pure_python(web: FakeWeb) -> None:
 @pytest.mark.usefixtures("python_readability")
 def test_empty_html_cannot_be_simplified_in_pure_python(web: FakeWeb) -> None:
     # The pure-Python extractor returns "<div></div>", which converts to whitespace.
-    web.add(PAGE, html("<html><body></body></html>"))
+    web.add(url=PAGE, response=html(body="<html><body></body></html>"))
     assert fetch_error() == NOT_SIMPLIFIED
 
 
@@ -392,18 +392,18 @@ SPA_SHELL = """<!doctype html><html><head><meta charset="utf-8">
 @pytest.mark.usefixtures("python_readability")
 @pytest.mark.parametrize("page", [SPA_SHELL, "<html><body></body></html>", ""])
 def test_empty_tree_in_pure_python(page: str) -> None:
-    assert fetch._html_to_markdown(page, PAGE)[0] == ""
+    assert fetch._html_to_markdown(html=page, url=PAGE)[0] == ""
 
 
 @pytest.mark.usefixtures("python_readability")
 def test_spa_shell_cannot_be_simplified(web: FakeWeb) -> None:
-    web.add(PAGE, html(SPA_SHELL))
+    web.add(url=PAGE, response=html(body=SPA_SHELL))
     assert fetch_error() == NOT_SIMPLIFIED
 
 
 def test_unavailable_readability_js_falls_back_to_python(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fetch, "extract_article", lambda html, url: None)
-    text, title = fetch._html_to_markdown(ARTICLE_HTML, PAGE)
+    monkeypatch.setattr(target=fetch, name="extract_article", value=lambda html, url: None)
+    text, title = fetch._html_to_markdown(html=ARTICLE_HTML, url=PAGE)
     assert "This is a link in a test paragraph" in text
     assert "https://example.com/x" not in text
     assert title == "Test Page"
@@ -412,8 +412,8 @@ def test_unavailable_readability_js_falls_back_to_python(monkeypatch: pytest.Mon
 def test_a_failed_second_run_keeps_the_first_result(monkeypatch: pytest.MonkeyPatch) -> None:
     page = "<html><body><p>short shell</p><div hidden><p>" + "long hidden content " * 20 + "</p></div></body></html>"
     results = iter([("<p>short shell</p>", "Shell"), None])
-    monkeypatch.setattr(fetch, "extract_article", lambda html, url: next(results))
-    assert fetch._html_to_markdown(page, PAGE) == ("short shell", "Shell")
+    monkeypatch.setattr(target=fetch, name="extract_article", value=lambda html, url: next(results))
+    assert fetch._html_to_markdown(html=page, url=PAGE) == ("short shell", "Shell")
 
 
 # Japanese text and U+2010 have no cp1252 encoding (a Western-locale Windows' default).
@@ -433,9 +433,9 @@ JA_ARTICLE = f"""<!doctype html>
 @pytest.mark.parametrize("body", [JA_ARTICLE, f"﻿{JA_ARTICLE}"], ids=["japanese", "japanese-with-bom"])
 def test_non_cp1252_page_is_simplified(web: FakeWeb, body: str) -> None:
     web.add(
-        PAGE, httpx.Response(200, content=body.encode("utf-8"), headers={"content-type": "text/html; charset=utf-8"})
+        url=PAGE, response=httpx.Response(status_code=200, content=body.encode("utf-8"), headers={"content-type": "text/html; charset=utf-8"})
     )
-    text = fetch_page(PAGE)
+    text = fetch_page(url=PAGE)
     assert JA_PARAGRAPH in text
     assert HYPHENATED in text
     assert "[link](https://example.jp/x)" in text
@@ -465,18 +465,18 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     original_js = fetch.extract_article
     original_py = readabilipy.simple_json.simple_json_from_html_string
 
-    def spy_js(page: str, url: str) -> tuple[str, str] | None:
-        result = original_js(page, url)
+    def spy_js(html: str, url: str) -> tuple[str, str] | None:
+        result = original_js(html=html, url=url)
         if result is not None:
-            seen.append(page)
+            seen.append(html)
         return result
 
-    def spy_py(page: str, **kwargs: Any) -> Any:
-        seen.append(page)
-        return original_py(page, **kwargs)
+    def spy_py(html: str, **kwargs: Any) -> Any:
+        seen.append(html)
+        return original_py(html=html, **kwargs)
 
-    monkeypatch.setattr(fetch, "extract_article", spy_js)
-    monkeypatch.setattr(readabilipy.simple_json, "simple_json_from_html_string", spy_py)
+    monkeypatch.setattr(target=fetch, name="extract_article", value=spy_js)
+    monkeypatch.setattr(target=readabilipy.simple_json, name="simple_json_from_html_string", value=spy_py)
     return seen
 
 
@@ -491,8 +491,8 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     ],
 )
 def test_hidden_ssr_content_is_recovered(web: FakeWeb, calls: list[str], hiding: str) -> None:
-    web.add(PAGE, html(ssr_page(hiding)))
-    text = fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=ssr_page(hiding=hiding)))
+    text = fetch_page(url=PAGE)
     assert "## Install" in text
     assert "rendered on the server" in text
     assert "configuration automatically" in text
@@ -503,14 +503,14 @@ def test_hidden_ssr_content_is_recovered(web: FakeWeb, calls: list[str], hiding:
 @pytest.mark.usefixtures("node_readability")
 @pytest.mark.parametrize("hiding", ['style="visibility: hidden"', 'aria-hidden="true"'])
 def test_newer_readability_hidings_come_back_too(web: FakeWeb, hiding: str) -> None:
-    web.add(PAGE, html(ssr_page(hiding)))
-    assert "rendered on the server" in fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=ssr_page(hiding=hiding)))
+    assert "rendered on the server" in fetch_page(url=PAGE)
 
 
 @pytest.mark.usefixtures("node_readability")
 def test_page_with_small_hidden_element_is_extracted_once(web: FakeWeb, calls: list[str]) -> None:
-    web.add(PAGE, html(f'<html><body>{SSR_ARTICLE}<div style="display:none">Copied to clipboard</div></body></html>'))
-    text = fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=f'<html><body>{SSR_ARTICLE}<div style="display:none">Copied to clipboard</div></body></html>'))
+    text = fetch_page(url=PAGE)
     assert "rendered on the server" in text
     assert "Copied to clipboard" not in text
     assert len(calls) == 1
@@ -530,10 +530,10 @@ def test_page_with_small_hidden_element_is_extracted_once(web: FakeWeb, calls: l
 def test_hidden_navigation_is_left_hidden(web: FakeWeb, calls: list[str], opening: str, closing: str) -> None:
     links = "".join(f'<li><a href="/p{i}">Navigation link number {i}</a></li>' for i in range(30))
     web.add(
-        PAGE,
-        html(f"<html><body><p>A short page with one visible paragraph.</p>{opening}<ul>{links}</ul>{closing}</body></html>"),
+        url=PAGE,
+        response=html(body=f"<html><body><p>A short page with one visible paragraph.</p>{opening}<ul>{links}</ul>{closing}</body></html>"),
     )
-    text = fetch_page(PAGE)
+    text = fetch_page(url=PAGE)
     assert "one visible paragraph" in text
     assert "Navigation link" not in text
     assert len(calls) == 1
@@ -544,13 +544,13 @@ def test_second_run_is_kept_only_when_it_gains_text(web: FakeWeb, calls: list[st
     # Readability.js discards a <select> even when visible, so unhiding it gains nothing.
     options = "".join(f"<option>Option number {i}</option>" for i in range(30))
     web.add(
-        PAGE,
-        html(
-            "<html><body><p>A short page with one visible paragraph.</p>"
+        url=PAGE,
+        response=html(
+            body="<html><body><p>A short page with one visible paragraph.</p>"
             f"<div hidden><select>{options}</select></div></body></html>"
         ),
     )
-    text = fetch_page(PAGE)
+    text = fetch_page(url=PAGE)
     assert "one visible paragraph" in text
     assert "Option number" not in text
     assert len(calls) == 2
@@ -558,8 +558,8 @@ def test_second_run_is_kept_only_when_it_gains_text(web: FakeWeb, calls: list[st
 
 @pytest.mark.usefixtures("python_readability")
 def test_pure_python_fallback_keeps_hidden_content_in_one_run(web: FakeWeb, calls: list[str]) -> None:
-    web.add(PAGE, html(ssr_page("hidden")))
-    assert "rendered on the server" in fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=ssr_page(hiding="hidden")))
+    assert "rendered on the server" in fetch_page(url=PAGE)
     assert len(calls) == 1
 
 
@@ -580,9 +580,9 @@ def test_pure_python_fallback_keeps_hidden_content_in_one_run(web: FakeWeb, call
     ],
 )
 def test_is_hidden_follows_readability(element: str, hidden: bool) -> None:
-    tag = BeautifulSoup(f"{element}text</div>", "html.parser").div
+    tag = BeautifulSoup(markup=f"{element}text</div>", features="html.parser").div
     assert tag is not None
-    assert fetch._is_hidden(tag) is hidden
+    assert fetch._is_hidden(tag=tag) is hidden
 
 
 # --- Charset ------------------------------------------------------------------------------------------------------
@@ -599,8 +599,8 @@ def document(meta: str, text: str) -> str:
 
 def decode(body: bytes, content_type: str | None = "text/html") -> str:
     headers = {} if content_type is None else {"content-type": content_type}
-    response = httpx.Response(200, content=body, headers=headers)
-    return fetch._decode_page(response, body)
+    response = httpx.Response(status_code=200, content=body, headers=headers)
+    return fetch._decode_page(response=response, content=body)
 
 
 @pytest.mark.parametrize(
@@ -615,43 +615,43 @@ def decode(body: bytes, content_type: str | None = "text/html") -> str:
     ],
 )
 def test_a_charset_declared_only_in_the_html_is_honored(meta: str, encoding: str, text: str) -> None:
-    assert text in decode(document(meta, text).encode(encoding))
+    assert text in decode(body=document(meta=meta, text=text).encode(encoding))
 
 
 def test_a_declared_charset_is_honored_without_a_content_type_header() -> None:
-    body = document('<meta charset="Shift_JIS">', JAPANESE).encode("shift_jis")
-    assert JAPANESE in decode(body, content_type=None)
+    body = document(meta='<meta charset="Shift_JIS">', text=JAPANESE).encode("shift_jis")
+    assert JAPANESE in decode(body=body, content_type=None)
 
 
 def test_xhtml_content_type_is_scanned() -> None:
-    body = document('<meta charset="windows-1251">', RUSSIAN).encode("cp1251")
-    assert RUSSIAN in decode(body, content_type="application/xhtml+xml")
+    body = document(meta='<meta charset="windows-1251">', text=RUSSIAN).encode("cp1251")
+    assert RUSSIAN in decode(body=body, content_type="application/xhtml+xml")
 
 
 @pytest.mark.usefixtures("node_readability")
 def test_the_extracted_markdown_is_decoded_too(web: FakeWeb) -> None:
-    web.add(PAGE, html_bytes(document('<meta charset="Shift_JIS">', JAPANESE).encode("shift_jis")))
-    assert JAPANESE in fetch_page(PAGE)
+    web.add(url=PAGE, response=html_bytes(body=document(meta='<meta charset="Shift_JIS">', text=JAPANESE).encode("shift_jis")))
+    assert JAPANESE in fetch_page(url=PAGE)
 
 
 def html_bytes(body: bytes) -> httpx.Response:
-    return httpx.Response(200, content=body, headers={"content-type": "text/html"})
+    return httpx.Response(status_code=200, content=body, headers={"content-type": "text/html"})
 
 
 def test_a_header_charset_wins_over_the_html_declaration() -> None:
-    body = document('<meta charset="Shift_JIS">', RUSSIAN).encode("cp1251")
-    assert RUSSIAN in decode(body, content_type="text/html; charset=windows-1251")
+    body = document(meta='<meta charset="Shift_JIS">', text=RUSSIAN).encode("cp1251")
+    assert RUSSIAN in decode(body=body, content_type="text/html; charset=windows-1251")
 
 
 def test_a_byte_order_mark_wins_over_the_html_declaration() -> None:
-    body = b"\xef\xbb\xbf" + document('<meta charset="Shift_JIS">', JAPANESE).encode("utf-8")
-    assert JAPANESE in decode(body)
+    body = b"\xef\xbb\xbf" + document(meta='<meta charset="Shift_JIS">', text=JAPANESE).encode("utf-8")
+    assert JAPANESE in decode(body=body)
 
 
 def test_a_declaration_on_a_non_html_body_is_ignored() -> None:
-    body = document('<meta charset="windows-1251">', JAPANESE).encode("utf-8")
-    assert JAPANESE in decode(body, content_type="text/plain")
-    assert JAPANESE in decode(body, content_type='text/plain; name="page.html"')
+    body = document(meta='<meta charset="windows-1251">', text=JAPANESE).encode("utf-8")
+    assert JAPANESE in decode(body=body, content_type="text/plain")
+    assert JAPANESE in decode(body=body, content_type='text/plain; name="page.html"')
 
 
 @pytest.mark.parametrize(
@@ -670,7 +670,7 @@ def test_a_declaration_on_a_non_html_body_is_ignored() -> None:
     ],
 )
 def test_text_that_is_not_a_declaration_leaves_utf8_alone(head: str) -> None:
-    assert JAPANESE in decode(document(head, JAPANESE).encode("utf-8"))
+    assert JAPANESE in decode(body=document(meta=head, text=JAPANESE).encode("utf-8"))
 
 
 def test_a_declaration_after_other_tags_and_comments_is_found() -> None:
@@ -678,13 +678,13 @@ def test_a_declaration_after_other_tags_and_comments_is_found() -> None:
         '<!-- <meta charset="utf-8"> --><link rel="icon" href="/i.png">'
         '<meta name="viewport" content="width=device-width"><meta charset=Shift_JIS>'
     )
-    assert JAPANESE in decode(document(head, JAPANESE).encode("shift_jis"))
+    assert JAPANESE in decode(body=document(meta=head, text=JAPANESE).encode("shift_jis"))
 
 
 def test_a_declaration_past_the_first_1024_bytes_is_ignored() -> None:
     padding = "<!-- " + "x" * 1100 + " -->"
     body = f"<html><head>{padding}<meta charset=windows-1251></head><body><p>{JAPANESE}</p></body></html>".encode()
-    assert JAPANESE in decode(body)
+    assert JAPANESE in decode(body=body)
 
 
 @pytest.mark.parametrize(
@@ -706,17 +706,17 @@ def test_a_declaration_past_the_first_1024_bytes_is_ignored() -> None:
 )
 def test_an_unusable_declared_charset_falls_back_to_utf8(declared: str) -> None:
     marker = JAPANESE + " \\u0041 +AEI-"
-    body = document(f'<meta charset="{declared}">', marker).encode("utf-8")
-    assert f"<p>{marker}</p>" in decode(body)
+    body = document(meta=f'<meta charset="{declared}">', text=marker).encode("utf-8")
+    assert f"<p>{marker}</p>" in decode(body=body)
 
 
 def test_x_user_defined_is_read_as_windows_1252_like_browsers() -> None:
-    assert "café" in decode(document('<meta charset="x-user-defined">', "café").encode("cp1252"))
+    assert "café" in decode(body=document(meta='<meta charset="x-user-defined">', text="café").encode("cp1252"))
 
 
 @pytest.mark.parametrize("declared", ["utf-16", "UTF-16LE", "utf-32"])
 def test_a_utf16_or_utf32_declaration_is_read_as_utf8(declared: str) -> None:
-    assert JAPANESE in decode(document(f'<meta charset="{declared}">', JAPANESE).encode("utf-8"))
+    assert JAPANESE in decode(body=document(meta=f'<meta charset="{declared}">', text=JAPANESE).encode("utf-8"))
 
 
 # --- Page title ---------------------------------------------------------------------------------------------------
@@ -733,8 +733,8 @@ SPHINX_PAGE = f"""<!DOCTYPE html>
 
 @pytest.mark.usefixtures("node_readability")
 def test_readability_js_result_gains_the_dropped_title(web: FakeWeb) -> None:
-    web.add(PAGE, html(SPHINX_PAGE))
-    text = fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=SPHINX_PAGE))
+    text = fetch_page(url=PAGE)
     # Readability.js's title keeps the site name that <title> adds.
     assert text.startswith("# What’s new in 2.1.0 (Aug 30, 2023) — pandas documentation\n\n")
     assert text.count("What’s new in 2.1.0") == 1
@@ -743,8 +743,8 @@ def test_readability_js_result_gains_the_dropped_title(web: FakeWeb) -> None:
 
 @pytest.mark.usefixtures("python_readability")
 def test_python_result_is_not_given_a_second_title(web: FakeWeb) -> None:
-    web.add(PAGE, html(SPHINX_PAGE))
-    text = fetch_page(PAGE)
+    web.add(url=PAGE, response=html(body=SPHINX_PAGE))
+    text = fetch_page(url=PAGE)
     assert not text.startswith("# ")
     assert "What’s new in 2.1.0" in text
 
@@ -763,12 +763,12 @@ def test_python_result_is_not_given_a_second_title(web: FakeWeb) -> None:
     ],
 )
 def test_with_title(content: str, expected: str) -> None:
-    assert fetch._with_title(content, "Title Here") == expected
+    assert fetch._with_title(content=content, title="Title Here") == expected
 
 
 @pytest.mark.parametrize("title", ["", "  ", "—"])
 def test_a_title_without_words_is_not_added(title: str) -> None:
-    assert fetch._with_title("Body.", title) == "Body."
+    assert fetch._with_title(content="Body.", title=title) == "Body."
 
 
 @pytest.mark.parametrize(
@@ -776,7 +776,7 @@ def test_a_title_without_words_is_not_added(title: str) -> None:
     [("Rust", "Trust the compiler."), ("Go", "Algorithms make this possible."), ("Rust Guide", "# Rust Gui\n")],
 )
 def test_partial_words_do_not_match(title: str, content: str) -> None:
-    assert fetch._with_title(content, title) == f"# {title}\n\n{content}"
+    assert fetch._with_title(content=content, title=title) == f"# {title}\n\n{content}"
 
 
 @pytest.mark.parametrize(
@@ -788,7 +788,7 @@ def test_partial_words_do_not_match(title: str, content: str) -> None:
     ],
 )
 def test_markup_around_the_title_still_matches(title: str, content: str) -> None:
-    assert fetch._with_title(content, title) == content
+    assert fetch._with_title(content=content, title=title) == content
 
 
 @pytest.mark.parametrize(
@@ -800,7 +800,7 @@ def test_markup_around_the_title_still_matches(title: str, content: str) -> None
     ],
 )
 def test_heading_escapes_markdown_and_html(title: str, heading: str) -> None:
-    assert fetch._with_title("Body.", title) == f"{heading}\n\nBody."
+    assert fetch._with_title(content="Body.", title=title) == f"{heading}\n\nBody."
 
 
 # --- Response size cap --------------------------------------------------------------------------------------------
@@ -812,7 +812,7 @@ CHUNK = 300
 
 @pytest.fixture
 def small_cap(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(fetch, "MAX_RESPONSE_BYTES", CAP)
+    monkeypatch.setattr(target=fetch, name="MAX_RESPONSE_BYTES", value=CAP)
 
 
 class Body:
@@ -835,7 +835,7 @@ class Body:
 
 def streamed(body: Body, **headers: str) -> httpx.Response:
     """A response with no Content-Length (chunked), unless one is passed."""
-    return httpx.Response(200, content=body.stream(), headers={"content-type": "text/plain", **headers})
+    return httpx.Response(status_code=200, content=body.stream(), headers={"content-type": "text/plain", **headers})
 
 
 def too_large(declared: int | None = None) -> str:
@@ -849,26 +849,26 @@ def test_the_cap_is_five_mebibytes() -> None:
 
 @pytest.mark.usefixtures("small_cap")
 def test_a_body_of_exactly_the_cap_is_returned_whole(web: FakeWeb) -> None:
-    web.add(PAGE, streamed(Body(CAP, b"b")))
-    assert fetch_page(PAGE) == f"{RAW_PLAIN}{'b' * CAP}"
+    web.add(url=PAGE, response=streamed(body=Body(total=CAP, fill=b"b")))
+    assert fetch_page(url=PAGE) == f"{RAW_PLAIN}{'b' * CAP}"
 
 
 @pytest.mark.usefixtures("small_cap")
 def test_a_declared_body_of_exactly_the_cap_is_returned_whole(web: FakeWeb) -> None:
-    web.add(PAGE, httpx.Response(200, content=b"c" * CAP, headers={"content-type": "text/plain"}))
-    assert fetch_page(PAGE) == f"{RAW_PLAIN}{'c' * CAP}"
+    web.add(url=PAGE, response=httpx.Response(status_code=200, content=b"c" * CAP, headers={"content-type": "text/plain"}))
+    assert fetch_page(url=PAGE) == f"{RAW_PLAIN}{'c' * CAP}"
 
 
 @pytest.mark.usefixtures("small_cap")
 def test_a_body_one_byte_over_the_cap_is_refused(web: FakeWeb) -> None:
-    web.add(PAGE, streamed(Body(CAP + 1)))
+    web.add(url=PAGE, response=streamed(body=Body(total=CAP + 1)))
     assert fetch_error() == too_large()
 
 
 @pytest.mark.usefixtures("small_cap")
 def test_an_endless_body_stops_being_read_at_the_cap(web: FakeWeb) -> None:
     body = Body()
-    web.add(PAGE, streamed(body))
+    web.add(url=PAGE, response=streamed(body=body))
     assert fetch_error() == too_large()
     # The chunk that crosses the cap is the last one taken.
     assert body.chunks_sent == CAP // CHUNK + 1
@@ -877,27 +877,27 @@ def test_an_endless_body_stops_being_read_at_the_cap(web: FakeWeb) -> None:
 @pytest.mark.usefixtures("small_cap")
 def test_a_declared_length_over_the_cap_is_refused_unread(web: FakeWeb) -> None:
     body = Body()
-    web.add(PAGE, streamed(body, **{"content-length": str(CAP + 1)}))
+    web.add(url=PAGE, response=streamed(body=body, **{"content-length": str(CAP + 1)}))
     assert fetch_error() == too_large(declared=CAP + 1)
     assert body.chunks_sent == 0
 
 
 @pytest.mark.usefixtures("small_cap")
 def test_an_unparsable_content_length_falls_back_to_the_streamed_cap(web: FakeWeb) -> None:
-    web.add(PAGE, streamed(Body(), **{"content-length": "lots"}))
+    web.add(url=PAGE, response=streamed(body=Body(), **{"content-length": "lots"}))
     assert fetch_error() == too_large()
 
 
 @pytest.mark.usefixtures("small_cap")
 def test_the_cap_counts_decompressed_bytes(web: FakeWeb) -> None:
-    compressed = gzip.compress(b"a" * (CAP * 10))
+    compressed = gzip.compress(data=b"a" * (CAP * 10))
     assert len(compressed) < CAP
-    web.add(PAGE, encoded(compressed, "gzip"))
+    web.add(url=PAGE, response=encoded(body=compressed, coding="gzip"))
     assert fetch_error() == too_large()
 
 
 def test_a_redirect_loop_is_refused(web: FakeWeb) -> None:
-    web.add(PAGE, httpx.Response(302, headers={"location": PAGE}))
+    web.add(url=PAGE, response=httpx.Response(status_code=302, headers={"location": PAGE}))
     assert "TooManyRedirects" in fetch_error()
     # The first request and the 20 redirects httpx allows by default.
     assert len(web.requests) == 21
@@ -906,7 +906,7 @@ def test_a_redirect_loop_is_refused(web: FakeWeb) -> None:
 def encoded(body: bytes, coding: str) -> httpx.Response:
     # Over a stream, not content=, which httpx would decode while building the response.
     return httpx.Response(
-        200, stream=httpx.ByteStream(body), headers={"content-type": "text/plain", "content-encoding": coding}
+        status_code=200, stream=httpx.ByteStream(stream=body), headers={"content-type": "text/plain", "content-encoding": coding}
     )
 
 
@@ -928,25 +928,25 @@ def raw_deflate(data: bytes) -> bytes:
     ],
 )
 def test_a_gzip_or_deflate_body_is_decoded(web: FakeWeb, coding: str, encode: Callable[[bytes], bytes]) -> None:
-    web.add(PAGE, encoded(encode(b"d" * CAP), coding))
-    assert fetch_page(PAGE) == f"{RAW_PLAIN}{'d' * CAP}"
+    web.add(url=PAGE, response=encoded(body=encode(b"d" * CAP), coding=coding))
+    assert fetch_page(url=PAGE) == f"{RAW_PLAIN}{'d' * CAP}"
 
 
 def test_an_identity_coding_is_read_as_is(web: FakeWeb) -> None:
-    web.add(PAGE, encoded(b"plain", "identity"))
-    assert fetch_page(PAGE) == f"{RAW_PLAIN}plain"
+    web.add(url=PAGE, response=encoded(body=b"plain", coding="identity"))
+    assert fetch_page(url=PAGE) == f"{RAW_PLAIN}plain"
 
 
 # x-gzip: an old alias of gzip that httpx doesn't decode.
 @pytest.mark.parametrize("coding", ["br", "zstd", "gzip, gzip", "compress", "x-gzip"])
 def test_a_coding_other_than_gzip_or_deflate_is_refused(web: FakeWeb, coding: str) -> None:
-    web.add(PAGE, encoded(b"\x00\x01\x02", coding))
+    web.add(url=PAGE, response=encoded(body=b"\x00\x01\x02", coding=coding))
     assert fetch_error() == f"Failed to fetch {PAGE}: unsupported content encoding {coding}"
 
 
 @pytest.mark.parametrize("coding", ["gzip", "deflate"])
 def test_a_corrupt_body_is_a_decoding_error(web: FakeWeb, coding: str) -> None:
-    web.add(PAGE, encoded(b"\xff" * 64, coding))
+    web.add(url=PAGE, response=encoded(body=b"\xff" * 64, coding=coding))
     assert fetch_error().startswith(f"Failed to fetch {PAGE}: DecodingError(")
 
 
@@ -960,9 +960,9 @@ def refused(url: str, host: str, address: str) -> str:
 def test_redirect_to_private_address_is_refused(web: FakeWeb) -> None:
     # Every hop is checked, so a public URL can't bounce the fetch to a link-local metadata address.
     metadata = "http://169.254.169.254/latest/meta-data/"
-    web.add(PAGE, httpx.Response(302, headers={"location": metadata}))
-    web.add(metadata, plain("instance-secret"))
-    assert fetch_error() == refused(metadata, "169.254.169.254", "169.254.169.254")
+    web.add(url=PAGE, response=httpx.Response(status_code=302, headers={"location": metadata}))
+    web.add(url=metadata, response=plain(body="instance-secret"))
+    assert fetch_error() == refused(url=metadata, host="169.254.169.254", address="169.254.169.254")
     assert web.urls() == [PAGE]
 
 
@@ -990,7 +990,7 @@ def test_redirect_to_private_address_is_refused(web: FakeWeb) -> None:
 )
 def test_private_address_is_refused_before_any_request(web: FakeWeb, address: str) -> None:
     host = f"[{address}]" if ":" in address else address
-    message = fetch_error(f"http://{host}/admin")
+    message = fetch_error(url=f"http://{host}/admin")
     # httpx normalizes the host (::ffff:127.0.0.1 becomes ::ffff:7f00:1), so only the shape is pinned.
     assert message.startswith("Refused to fetch http://")
     assert "which is not a public address" in message
@@ -1002,7 +1002,7 @@ def test_hostname_resolving_to_a_private_address_is_refused(web: FakeWeb, addres
     # Fails closed when any one of a name's addresses is private.
     web.dns["intranet.example.com"] = [PUBLIC_IP, address]
     url = "https://intranet.example.com/"
-    assert fetch_error(url) == refused(url, "intranet.example.com", address)
+    assert fetch_error(url=url) == refused(url=url, host="intranet.example.com", address=address)
     assert web.requests == []
 
 
@@ -1012,16 +1012,16 @@ def test_hostname_resolving_to_a_private_address_is_refused(web: FakeWeb, addres
 def test_public_addresses_in_special_ranges_are_allowed(web: FakeWeb, address: str) -> None:
     web.dns["anycast.example.com"] = [address]
     url = "https://anycast.example.com/"
-    web.add(url, plain("ok"))
-    assert fetch_page(url) == f"{RAW_PLAIN}ok"
+    web.add(url=url, response=plain(body="ok"))
+    assert fetch_page(url=url) == f"{RAW_PLAIN}ok"
     assert web.urls() == [url]
 
 
 def test_unresolvable_host_is_left_to_the_transport(web: FakeWeb) -> None:
     url = "https://unknown.example/"
     web.dns["unknown.example"] = []
-    web.add(url, plain("ok"))
-    assert fetch_page(url) == f"{RAW_PLAIN}ok"
+    web.add(url=url, response=plain(body="ok"))
+    assert fetch_page(url=url) == f"{RAW_PLAIN}ok"
     assert web.lookups == ["unknown.example"]
 
 
@@ -1038,8 +1038,8 @@ def test_guard_resolves_the_name_the_connection_uses(web: FakeWeb, url: str, con
     web.dns["fass.example.com"] = [PUBLIC_IP]
     web.dns["σοφοσ.example.com"] = [PUBLIC_IP]
     web.dns[connected_host] = ["127.0.0.1"]
-    web.add(f"http://{connected_host}/", plain("internal-secret"))
-    assert f": {connected_host} resolves to 127.0.0.1, which is not a public" in fetch_error(url)
+    web.add(url=f"http://{connected_host}/", response=plain(body="internal-secret"))
+    assert f": {connected_host} resolves to 127.0.0.1, which is not a public" in fetch_error(url=url)
     assert web.lookups == [connected_host]
     assert web.requests == []
 
@@ -1047,7 +1047,7 @@ def test_guard_resolves_the_name_the_connection_uses(web: FakeWeb, url: str, con
 def test_guard_uses_the_real_resolver() -> None:
     # No web fixture: the real getaddrinfo resolves localhost to loopback, refused before any connection.
     url = "http://localhost:9/"
-    assert fetch_error(url).startswith(f"Refused to fetch {url}: localhost resolves to ")
+    assert fetch_error(url=url).startswith(f"Refused to fetch {url}: localhost resolves to ")
 
 
 # --- The Readability.js runner ------------------------------------------------------------------------------------
@@ -1062,15 +1062,15 @@ def fresh_probe() -> Iterator[None]:
 
 @pytest.mark.usefixtures("fresh_probe")
 def test_no_node_on_path(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    monkeypatch.setattr(fetch.shutil, "which", lambda _: None)
-    assert fetch.extract_article(ARTICLE_HTML, PAGE) is None
+    monkeypatch.setattr(target=fetch.shutil, name="which", value=lambda cmd: None)
+    assert fetch.extract_article(html=ARTICLE_HTML, url=PAGE) is None
     assert "Node.js was not found on PATH" in caplog.text
 
 
 @pytest.mark.usefixtures("fresh_probe")
 def test_probe_runs_once_per_process(monkeypatch: pytest.MonkeyPatch) -> None:
     probes: list[bool] = []
-    monkeypatch.setattr(fetch, "_find_node", lambda: probes.append(True) or "node")
+    monkeypatch.setattr(target=fetch, name="_find_node", value=lambda: probes.append(True) or "node")
     assert fetch.node_path() == "node"
     assert fetch.node_path() == "node"
     assert probes == [True]
@@ -1081,9 +1081,9 @@ def test_hanging_extraction_is_killed_and_falls_back(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # A script that keeps node running for an hour in place of Readability.js.
-    monkeypatch.setattr(fetch, "_READABILITY_JS", "setTimeout(() => {}, 3600000);")
-    monkeypatch.setattr(fetch, "EXTRACT_TIMEOUT_SECONDS", 1.0)
-    text, _ = fetch._html_to_markdown(ARTICLE_HTML, PAGE)
+    monkeypatch.setattr(target=fetch, name="_READABILITY_JS", value="setTimeout(() => {}, 3600000);")
+    monkeypatch.setattr(target=fetch, name="EXTRACT_TIMEOUT_SECONDS", value=1.0)
+    text, _ = fetch._html_to_markdown(html=ARTICLE_HTML, url=PAGE)
     assert "did not finish within 1 s and was killed" in caplog.text
     assert "This is a link in a test paragraph" in text
     assert "https://example.com/x" not in text

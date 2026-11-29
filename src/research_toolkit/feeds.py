@@ -80,7 +80,7 @@ def _body(entry) -> str:
 
 def _published(entry) -> datetime | None:
     parsed = entry.get("published_parsed") or entry.get("updated_parsed")  # struct_time in UTC
-    return datetime.fromtimestamp(calendar.timegm(parsed), timezone.utc) if parsed else None
+    return datetime.fromtimestamp(calendar.timegm(tuple=parsed), timezone.utc) if parsed else None
 
 
 def read_feed(url: str, *, etag: str | None = None, modified: str | None = None,
@@ -92,30 +92,30 @@ def read_feed(url: str, *, etag: str | None = None, modified: str | None = None,
     if modified:
         headers["If-Modified-Since"] = modified
 
-    response = httpx.get(url, headers=headers, timeout=timeout, follow_redirects=True)
+    response = httpx.get(url=url, headers=headers, timeout=timeout, follow_redirects=True)
     if response.status_code == 304:
-        return FeedResult(url, 304, etag, modified)
+        return FeedResult(url=url, status=304, etag=etag, modified=modified)
     response.raise_for_status()
 
-    parsed = feedparser.parse(response.content)
+    parsed = feedparser.parse(url_file_stream_or_string=response.content)
     if parsed.bozo and not parsed.entries:
         raise ValueError(f"{url} is not a readable feed: {parsed.bozo_exception}")
 
     source = parsed.feed.get("title", url)
     items = []
     for entry in parsed.entries:
-        html = _body(entry)
+        html = _body(entry=entry)
         link = entry.get("link", "")
         items.append(FeedItem(
             source=source,
             id=entry.get("id") or link,
             title=entry.get("title", "").strip(),
             url=link,
-            published=_published(entry),
+            published=_published(entry=entry),
             author=entry.get("author"),
-            text=html_to_text(html),
+            text=html_to_text(html=html),
             html=html,
         ))
     items.sort(key=lambda i: i.published or datetime.min.replace(tzinfo=timezone.utc), reverse=True)
-    return FeedResult(url, response.status_code, response.headers.get("etag"),
-                      response.headers.get("last-modified"), items)
+    return FeedResult(url=url, status=response.status_code, etag=response.headers.get("etag"),
+                      modified=response.headers.get("last-modified"), items=items)
