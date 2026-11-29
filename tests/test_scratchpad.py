@@ -66,12 +66,12 @@ def scratchpad(request: pytest.FixtureRequest, tmp_path: Path) -> Scratchpad:
 
 
 def test_a_saved_result_loads_back_by_thread_and_id(scratchpad: Scratchpad) -> None:
-    scratchpad.save("thread-1", "call_abc", "text one", "md")
-    scratchpad.save("tmp", "call_abc", "text two", "json")
-    assert scratchpad.load("thread-1", "call_abc") == "text one"
-    assert scratchpad.load("tmp", "call_abc") == "text two"
-    assert scratchpad.load("thread-2", "call_abc") is None
-    assert scratchpad.load("thread-1", "call_other") is None
+    scratchpad.save(thread_id="thread-1", tool_call_id="call_abc", text="text one", suffix="md")
+    scratchpad.save(thread_id="tmp", tool_call_id="call_abc", text="text two", suffix="json")
+    assert scratchpad.load(thread_id="thread-1", tool_call_id="call_abc") == "text one"
+    assert scratchpad.load(thread_id="tmp", tool_call_id="call_abc") == "text two"
+    assert scratchpad.load(thread_id="thread-2", tool_call_id="call_abc") is None
+    assert scratchpad.load(thread_id="thread-1", tool_call_id="call_other") is None
 
 
 def test_the_folder_layout(tmp_path: Path) -> None:
@@ -83,11 +83,11 @@ def test_the_folder_layout(tmp_path: Path) -> None:
 def test_the_folder_refuses_ids_that_are_not_plain_names(tmp_path: Path, unsafe: str) -> None:
     folder = FolderScratchpad(folder=tmp_path / "pad")
     (tmp_path / "outside.md").write_text("secret", encoding="utf-8")
-    assert folder.load("tmp", unsafe) is None
+    assert folder.load(thread_id="tmp", tool_call_id=unsafe) is None
     with pytest.raises(expected_exception=ValueError):
-        folder.save("tmp", unsafe, "x", "md")
+        folder.save(thread_id="tmp", tool_call_id=unsafe, text="x", suffix="md")
     with pytest.raises(expected_exception=ValueError):
-        folder.save(unsafe, "call_abc", "x", "md")
+        folder.save(thread_id=unsafe, tool_call_id="call_abc", text="x", suffix="md")
 
 
 # --- What the model sees ------------------------------------------------------------------------------------------

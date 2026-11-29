@@ -1,10 +1,11 @@
 """The research agent: a supervisor that keeps the memory and routes each question to one research subagent, whose
-report a validator checks, round by round, before the supervisor answers.
+report a critic checks, round by round, before the supervisor answers.
 
-    memory -> route -> research (subagent <-> validator, up to 3 rounds) -> answer -> save
+    memory -> route -> research (subagent <-> critic, up to 3 rounds) -> answer -> save
 """
 
 import json
+import operator
 from datetime import date
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypedDict
@@ -25,6 +26,7 @@ from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 from pydantic import BaseModel, Field
+from research_toolkit.claims import claim_checker
 from research_toolkit.memory import DEFAULT_FOLDER as DEFAULT_MEMORY_FOLDER
 from research_toolkit.memory import Answer, memory_index, memory_tools, read_memories
 from research_toolkit.prompts import PromptName, load_prompt
@@ -49,8 +51,10 @@ from research_toolkit.tools import (
 
 SUPERVISOR_STEPS = 10
 AGENT_STEPS = 25
-# Rounds of validator feedback the subagent improves its report on; the verdict after the last one goes up as is.
+# Rounds of critic feedback the subagent improves its report on; the verdict after the last one goes up as is.
 FEEDBACK_ROUNDS = 3
+# Claim-checker calls in flight at once, on groot-fan's free slots (the critic and supervisor hold two of 32).
+CHECKER_CONCURRENCY = 24
 # Each research subagent's system prompt and tools, and which of the tools can return results long enough to page.
 SUBAGENTS: dict[str, tuple[PromptName, list[BaseTool]]] = {
     "web": ("web_agent", [web_search, extract_page]),
@@ -97,6 +101,16 @@ class Verdict(BaseModel):
     )
 
 
+class ResearchReport(BaseModel):
+    """One report the research subagent gave the critic."""
+
+    report: str
+
+
+# The research subagent and the critic in turn: each report, then the critic's verdict on it.
+Exchange = list[ResearchReport | Verdict]
+
+
 class ResearchInput(TypedDict):
     """What the supervisor sends a research subagent."""
 
@@ -105,7 +119,7 @@ class ResearchInput(TypedDict):
 
 
 class ResearchState(ResearchInput):
-    """One question's research: what the subagent was sent, its conversation, and the validator's verdict. Each key
+    """One question's research: what the subagent was sent, its conversation, and the critic's verdict. Each key
     past the input is set by a step before the steps that read it."""
 
     research_messages: list[AnyMessage]
@@ -113,6 +127,8 @@ class ResearchState(ResearchInput):
     gaps: list[str]
     rounds: int
     sources: list[Source]
+    # Every report and verdict of this question's research, for inspection; each step adds its own.
+    exchange: Annotated[Exchange, operator.add]
 
 
 class SupervisorInput(TypedDict):
@@ -133,11 +149,13 @@ class SupervisorState(SupervisorInput):
     report: str
     gaps: list[str]
     sources: list[Source]
+    # The current question's research exchange, as the research subgraph ends it.
+    exchange: Exchange
     structured_response: ResearchAgentResponse
 
 
 def _read_tool_output(outputs: dict[str, str], page_tokens: int) -> BaseTool:
-    """The validator's tool: one page of a research tool call's full output."""
+    """The critic's tool: one page of a research tool call's full output."""
 
     @tool(parse_docstring=True, error_on_invalid_docstring=True)
     def read_tool_output(tool_call_id: str, page: int = 1) -> str:
@@ -173,8 +191,8 @@ def create_research_agent(
 
     supervisor_llm = llm(slot=0)
     research_llm = llm(slot=1)
-    # The validator thinks through every claim against long tool outputs before its verdict.
-    validator_llm = llm(max_tokens=32_768, slot=2)
+    # The critic thinks through every claim and its passage before its verdict.
+    critic_llm = llm(max_tokens=32_768, slot=2)
     saver_llm = llm(slot=3)
     # The extractor's calls run in parallel on whichever of groot-fan's 32 slots are free, without thinking.
     extractor = llm(thinking=False)
@@ -208,7 +226,7 @@ def create_research_agent(
         )
         for name, (prompt, tools) in SUBAGENTS.items()
     }
-    validator_prompt = load_prompt(name="validator").format(today=today)
+    critic_prompt = load_prompt(name="critic").format(today=today)
 
     saver = create_agent(
         model=saver_llm,
@@ -266,7 +284,7 @@ def create_research_agent(
         )
 
     def answer(state: SupervisorState) -> dict[str, Any]:
-        """Step 3: the supervisor answers the user from the validated report, naming any gaps still open."""
+        """Step 3: the supervisor answers the user from the reviewed report, naming any gaps still open."""
         gaps = "\n".join(f"- {gap}" for gap in state["gaps"]) or "None."
         task = HumanMessage(
             content=load_prompt(name="supervisor_answer").format(
@@ -312,10 +330,10 @@ def create_research_agent(
         )
         return {}
 
-    # --- The research: a subagent and the validator -----------------------------------------------------------
+    # --- The research: a subagent and the critic --------------------------------------------------------------
 
     def research(state: ResearchState) -> dict[str, Any]:
-        """A subagent run: the brief first, then the validator's feedback added to its conversation each round."""
+        """A subagent run: the brief first, then the critic's feedback added to its conversation each round."""
         if "research_messages" not in state:
             history: list[AnyMessage] = []
             task = HumanMessage(content=state["brief"])
@@ -329,35 +347,45 @@ def create_research_agent(
             input={"messages": [*history, task]},
             config={"recursion_limit": AGENT_STEPS},
         )
+        report = result["messages"][-1].text
         return {
             "research_messages": result["messages"],
-            "report": result["messages"][-1].text,
+            "report": report,
+            "exchange": [ResearchReport(report=report)],
         }
 
-    def validate(state: ResearchState, config: RunnableConfig) -> dict[str, Any]:
-        """The validator checks the report against the brief and the subagent's tool calls."""
+    def critique(state: ResearchState, config: RunnableConfig) -> dict[str, Any]:
+        """The critic checks the report against the brief and the subagent's tool calls."""
         messages = state["research_messages"]
         calls = [
             call for m in messages if isinstance(m, AIMessage) for call in m.tool_calls
         ]
         # A long result's full text is in the scratchpad; the subagent saw only its extracted passages.
         outputs = {
-            m.tool_call_id: scratchpad.load(thread_id(config=config), m.tool_call_id)
+            m.tool_call_id: scratchpad.load(
+                thread_id=thread_id(config=config), tool_call_id=m.tool_call_id
+            )
             or m.text
             for m in messages
             if isinstance(m, ToolMessage)
         }
-        validator = create_agent(
-            model=validator_llm,
+        critic = create_agent(
+            model=critic_llm,
             tools=[
-                _read_tool_output(outputs=outputs, page_tokens=long_results.page_tokens)
+                _read_tool_output(outputs=outputs, page_tokens=long_results.page_tokens),
+                claim_checker(
+                    outputs=outputs,
+                    checker=extractor,
+                    page_tokens=long_results.page_tokens,
+                    max_concurrency=CHECKER_CONCURRENCY,
+                ),
             ],
-            system_prompt=validator_prompt,
+            system_prompt=critic_prompt,
             response_format=Verdict,
-            name="Validator",
+            name="Critic",
         )
         task = HumanMessage(
-            content=load_prompt(name="validator_task").format(
+            content=load_prompt(name="critic_task").format(
                 brief=state["brief"],
                 report=state["report"],
                 calls="\n".join(
@@ -366,29 +394,32 @@ def create_research_agent(
                 ),
             )
         )
-        verdict = validator.invoke(
-            input={"messages": [task]},
-            config={"recursion_limit": AGENT_STEPS},
-        )["structured_response"]
+        verdict = Verdict.model_validate(
+            obj=critic.invoke(
+                input={"messages": [task]},
+                config={"recursion_limit": AGENT_STEPS},
+            )["structured_response"]
+        )
         return {
             "gaps": [] if verdict.satisfied else verdict.gaps,
             "rounds": state.get("rounds", 0) + 1,
             "sources": sources(messages=messages),
+            "exchange": [verdict],
         }
 
-    def after_validation(state: ResearchState) -> str:
+    def after_critique(state: ResearchState) -> str:
         if not state["gaps"] or state["rounds"] > FEEDBACK_ROUNDS:
             return END
         return "research"
 
     research_graph = StateGraph(state_schema=ResearchState, input_schema=ResearchInput)
     research_graph.add_node(node=research)
-    research_graph.add_node(node=validate)
+    research_graph.add_node(node=critique)
     research_graph.add_edge(start_key=START, end_key="research")
-    research_graph.add_edge(start_key="research", end_key="validate")
+    research_graph.add_edge(start_key="research", end_key="critique")
     research_graph.add_conditional_edges(
-        source="validate",
-        path=after_validation,
+        source="critique",
+        path=after_critique,
         path_map=["research", END],
     )
 

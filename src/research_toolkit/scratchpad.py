@@ -39,10 +39,12 @@ DEFAULT_FOLDER = Path(__file__).resolve().parents[2] / "scratchpad"
 LOOKING_FOR = "looking_for"
 LOOKING_FOR_DESCRIPTION = (
     "What you need from this result, as a specific question in the words the source would likely use, not the "
-    "user's question copied. Only the passages that match it come back to you."
+    "user's question copied. A long result comes back as only the passages that match it, with a way to read "
+    "the rest."
 )
 NOTHING_RELEVANT = "NOTHING RELEVANT"
 EXTRACTOR_PROMPT = load_prompt(name="extractor").format(nothing_relevant=NOTHING_RELEVANT)
+EXTRACTOR_PAGE_PROMPT = load_prompt(name="extractor_page")
 
 
 # --- Backends -----------------------------------------------------------------------------------------------------
@@ -71,18 +73,18 @@ class FolderScratchpad(Scratchpad):
         self.folder = folder
 
     def save(self, thread_id: str, tool_call_id: str, text: str, suffix: str) -> None:
-        if not (_SAFE_ID.fullmatch(thread_id) and _SAFE_ID.fullmatch(tool_call_id)):
+        if not (_SAFE_ID.fullmatch(string=thread_id) and _SAFE_ID.fullmatch(string=tool_call_id)):
             raise ValueError(
                 f"unsafe scratchpad id: thread {thread_id!r}, tool call {tool_call_id!r}"
             )
         thread_folder = self.folder / thread_id
         thread_folder.mkdir(parents=True, exist_ok=True)
-        (thread_folder / f"{tool_call_id}.{suffix}").write_text(text, encoding="utf-8")
+        (thread_folder / f"{tool_call_id}.{suffix}").write_text(data=text, encoding="utf-8")
 
     def load(self, thread_id: str, tool_call_id: str) -> str | None:
-        if not (_SAFE_ID.fullmatch(thread_id) and _SAFE_ID.fullmatch(tool_call_id)):
+        if not (_SAFE_ID.fullmatch(string=thread_id) and _SAFE_ID.fullmatch(string=tool_call_id)):
             return None
-        found = sorted((self.folder / thread_id).glob(f"{tool_call_id}.*"))
+        found = sorted((self.folder / thread_id).glob(pattern=f"{tool_call_id}.*"))
         return found[0].read_text(encoding="utf-8") if found else None
 
 
@@ -129,7 +131,8 @@ def split_pages(text: str, page_tokens: int) -> list[str]:
         cost = estimate_tokens(text=line)
         if lines and used + cost > page_tokens:
             pages.append("\n".join(lines))
-            lines, used = [], 0
+            lines = []
+            used = 0
         lines.append(line)
         used += cost
     pages.append("\n".join(lines))
@@ -245,7 +248,7 @@ class LongResultMiddleware(AgentMiddleware):
             [
                 SystemMessage(content=EXTRACTOR_PROMPT),
                 HumanMessage(
-                    content=load_prompt(name="extractor_page").format(
+                    content=EXTRACTOR_PAGE_PROMPT.format(
                         name=name,
                         args=json.dumps(obj=args, ensure_ascii=False),
                         looking_for=looking_for,
@@ -255,7 +258,7 @@ class LongResultMiddleware(AgentMiddleware):
                     )
                 ),
             ]
-            for number, page in enumerate(pages, 1)
+            for number, page in enumerate(iterable=pages, start=1)
         ]
         replies = self.extractor.batch(
             inputs=prompts,
@@ -268,8 +271,6 @@ class LongResultMiddleware(AgentMiddleware):
         ]
 
     def _read_tool(self) -> BaseTool:
-        scratchpad, page_tokens = self.scratchpad, self.page_tokens
-
         @tool(parse_docstring=True, error_on_invalid_docstring=True)
         def read_tool_result(tool_call_id: str, page: int, runtime: ToolRuntime) -> str:
             """Read one page of a long tool result that was saved instead of shown in full.
@@ -278,10 +279,10 @@ class LongResultMiddleware(AgentMiddleware):
                 tool_call_id: The id the result was saved under, as given with its extracted passages.
                 page: The page to read, from 1.
             """
-            text = scratchpad.load(thread_id=thread_id(config=runtime.config), tool_call_id=tool_call_id)
+            text = self.scratchpad.load(thread_id=thread_id(config=runtime.config), tool_call_id=tool_call_id)
             if text is None:
                 return f"No saved result has the id {tool_call_id!r}."
-            return read_page(text=text, page=page, page_tokens=page_tokens)
+            return read_page(text=text, page=page, page_tokens=self.page_tokens)
 
         return read_tool_result
 
@@ -309,10 +310,10 @@ def _extracted_result(
     total = len(replies)
     found = [
         f"[page {number}/{total}]\n{reply.strip()}"
-        for number, reply in enumerate(replies, 1)
+        for number, reply in enumerate(iterable=replies, start=1)
         if reply is not None and not reply.strip().upper().startswith(NOTHING_RELEVANT)
     ]
-    failed = [str(number) for number, reply in enumerate(replies, 1) if reply is None]
+    failed = [str(number) for number, reply in enumerate(iterable=replies, start=1) if reply is None]
     lines = [
         f"{name}({json.dumps(obj=args, ensure_ascii=False)}) returned a long result ({total} pages), saved under the "
         f"id {tool_call_id!r}.",

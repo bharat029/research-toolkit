@@ -26,7 +26,6 @@ class TavilySearchResult(BaseModel):
     title: str
     content: str
     score: float
-    id: str
 
 
 def _error(message: str) -> str:
@@ -68,13 +67,13 @@ def web_search(
     except InvalidAPIKeyError:
         return _error(
             message="Web search is unavailable: the API key is invalid. Don't call web_search again in this run; "
-            "use the other tools and say in the answer that web search failed."
+            "use the other tools and say in the report that web search failed."
         )
     # 429 rate/credit limit; 403/432/433 plan or credit limits
     except (UsageLimitExceededError, ForbiddenError):
         return _error(
             message="Web search is unavailable: the usage limit was reached. Don't call web_search again in this run; "
-            "use the other tools and say in the answer that web search failed."
+            "use the other tools and say in the report that web search failed."
         )
     # Tavily's message says which argument is wrong and what it accepts
     except BadRequestError as e:
@@ -84,13 +83,13 @@ def web_search(
     except TavilyTimeoutError:
         return _error(
             message="Web search timed out. Try once more; if it times out again, "
-            "carry on without web search and say so in the answer."
+            "carry on without web search and say so in the report."
         )
     # connection failures and other HTTP statuses (e.g. 5xx)
     except requests.RequestException:
         return _error(
             message="Web search failed: the service couldn't be reached or had a server error. Try once more; "
-            "if it fails again, carry on without web search and say so in the answer."
+            "if it fails again, carry on without web search and say so in the report."
         )
 
     try:
@@ -100,7 +99,7 @@ def web_search(
     except ValidationError:
         return _error(
             message="Web search returned results in an unexpected format. "
-            "Carry on without web search and say so in the answer."
+            "Carry on without web search and say so in the report."
         )
     return json.dumps(obj=results, ensure_ascii=False)
 
@@ -108,9 +107,6 @@ def web_search(
 @tool(parse_docstring=True, error_on_invalid_docstring=True)
 def extract_page(url: str) -> str:
     """Read a whole web page, as markdown.
-
-    Use this when you want to read the whole page behind a URL, not just the excerpts web_search returned for it.
-    Pages can be very long.
 
     Returns the page as markdown, with its title as the first heading and links as absolute URLs.
 
@@ -122,7 +118,7 @@ def extract_page(url: str) -> str:
     except FetchError as e:
         return _error(
             message=f"{e}. Don't retry this URL; use the excerpts you already have "
-            "and say in the answer that the page couldn't be read."
+            "and say in the report that the page couldn't be read."
         )
 
 
@@ -226,14 +222,14 @@ def _hub_error(e: Exception, tool_name: str) -> str:
     elif isinstance(e, hf_errors.HfHubHTTPError) and e.response.status_code == 404:
         message = f"Not found on the Hub. Check the id and call {tool_name} again."
     elif isinstance(e, hf_errors.HfHubHTTPError) and e.response.status_code == 429:
-        message = f"The Hub's rate limit was reached. Don't call {tool_name} again in this run; say so in the answer."
+        message = f"The Hub's rate limit was reached. Don't call {tool_name} again in this run; say so in the report."
     elif isinstance(e, ValidationError):
-        message = f"The Hub returned data in an unexpected format. Carry on without {tool_name} and say so in the answer."
+        message = f"The Hub returned data in an unexpected format. Carry on without {tool_name} and say so in the report."
     # other HTTP statuses (e.g. 5xx), timeouts, connection failures
     else:  
         message = (
             "The Hub couldn't be reached or had a server error. Try once more; "
-            f"if it fails again, carry on without {tool_name} and say so in the answer."
+            f"if it fails again, carry on without {tool_name} and say so in the report."
         )
     return _error(message=message)
 
@@ -262,7 +258,7 @@ def list_models(
     Args:
         search: Text the model id must contain, e.g. "Qwen3.6-35B-A3B".
         author: Only models from this user or organization, e.g. "unsloth".
-        filter: Only models with this tag, e.g. "moe", "gguf", "text-generation", "license:apache-2.0".
+        filter: Only models with this tag, e.g. "moe", "gguf", "license:apache-2.0".
         pipeline_tag: Only models for this task, e.g. "text-generation".
         num_parameters: Only models whose total parameter count is in this range, e.g. "min:10B,max:40B",
             "min:6B" or "max:128B".
@@ -291,7 +287,7 @@ def model_info(repo_id: str) -> str:
 
     Returns id, url, author, created_at, last_modified, downloads, likes, pipeline_tag, library_name, tags,
     gated, base_model (set on quants and finetunes of another model), total_parameters, gguf_architecture,
-    context_length, and files (name and size in bytes; a GGUF split into "-00001-of-0000N" parts is one model
+    context_length, and files (name, size in bytes, and size_human in decimal GB/MB as the Hub shows them; a GGUF split into "-00001-of-0000N" parts is one model
     across all its parts).
 
     Args:
@@ -373,16 +369,16 @@ def list_daily_papers(
 
 
 @tool(parse_docstring=True, error_on_invalid_docstring=True)
-def paper_info(id: str) -> str:
+def paper_info(arxiv_id: str) -> str:
     """Get one paper from Hugging Face's paper pages.
 
     Returns id, url, arxiv_url, title, authors, published_at, upvotes, summary (the abstract).
 
     Args:
-        id: The paper's arXiv id, e.g. "2211.17192".
+        arxiv_id: The paper's arXiv id, e.g. "2211.17192".
     """
     try:
-        result = HubPaper.model_validate(obj=HfApi().paper_info(id=id)).model_dump(mode="json")
+        result = HubPaper.model_validate(obj=HfApi().paper_info(id=arxiv_id)).model_dump(mode="json")
     except HUB_ERRORS as e:
         return _hub_error(e=e, tool_name="paper_info")
     return json.dumps(obj=result, ensure_ascii=False)
@@ -392,7 +388,7 @@ def paper_info(id: str) -> str:
 def read_paper(arxiv_id: str) -> str:
     """Read a paper's full text, from its HTML page on arXiv, as markdown.
 
-    Returns the paper as markdown, with its title as the first heading. Papers can be very long.
+    Returns the paper as markdown, with its title as the first heading.
 
     Args:
         arxiv_id: The paper's arXiv id, e.g. "2211.17192".
@@ -402,6 +398,6 @@ def read_paper(arxiv_id: str) -> str:
         return fetch_page(url=url)
     except FetchError as e:
         return _error(
-            message=f"{e}. arXiv has no readable HTML for this paper; use its abstract from paper_info and say "
+            message=f"{e}. Use its abstract from paper_info and say "
             "in the report that the full text couldn't be read."
         )

@@ -5,6 +5,10 @@ from typing import Literal
 
 # One name per file in this folder.
 PromptName = Literal[
+    "checker",
+    "checker_page",
+    "critic",
+    "critic_task",
     "extractor",
     "extractor_page",
     "hub_agent",
@@ -16,8 +20,6 @@ PromptName = Literal[
     "supervisor_answer",
     "supervisor_memory",
     "supervisor_route",
-    "validator",
-    "validator_task",
     "web_agent",
 ]
 

@@ -57,7 +57,7 @@ def fetch_page(url: str) -> str:
     """
     response, body = _get(url=url)
     text = _decode_page(response=response, content=body)
-    content_type = response.headers.get("content-type", "")
+    content_type = response.headers.get(key="content-type", default="")
     if _is_markdown(content_type=content_type):
         return text
     if _is_html(text=text, content_type=content_type):
@@ -84,10 +84,10 @@ def _get(url: str) -> tuple[httpx.Response, bytes]:
             follow_redirects=True,
             event_hooks={"request": [_refuse_private_destination]},
         ) as client:
-            with client.stream("GET", url) as response:
+            with client.stream(method="GET", url=url) as response:
                 if response.status_code >= 400:
                     raise FetchError(f"Failed to fetch {url}: status code {response.status_code}")
-                codings = [c.strip().lower() for c in response.headers.get("content-encoding", "").split(",")]
+                codings = [c.strip().lower() for c in response.headers.get(key="content-encoding", default="").split(sep=",")]
                 codings = [c for c in codings if c not in ("", "identity")]
                 if len(codings) > 1 or (codings and codings[0] not in ("gzip", "deflate")):
                     raise FetchError(f"Failed to fetch {url}: unsupported content encoding {', '.join(codings)}")
@@ -135,7 +135,7 @@ def _refuse_private_destination(request: httpx.Request) -> None:
     The name checked is ``raw_host``, the ASCII form the transport connects to; the Unicode ``host`` would be
     re-encoded by getaddrinfo into a different name for some labels (``ß`` becomes ``ss``).
     """
-    host = request.url.raw_host.decode("ascii")
+    host = request.url.raw_host.decode(encoding="ascii")
     if not host:
         return
     try:
@@ -153,7 +153,7 @@ def _refuse_private_destination(request: httpx.Request) -> None:
 
 def _decode_text(response: httpx.Response, content: bytes) -> str:
     """``content`` decoded as httpx's ``response.text`` would: the header's charset, else UTF-8."""
-    return content.decode(response.encoding or "utf-8", errors="replace")
+    return content.decode(encoding=response.encoding or "utf-8", errors="replace")
 
 
 def _decode_page(response: httpx.Response, content: bytes) -> str:
@@ -162,7 +162,7 @@ def _decode_page(response: httpx.Response, content: bytes) -> str:
     A byte order mark or a header charset wins. Otherwise the first 1024 bytes of an HTML (or untyped) body are
     scanned for a declaration, which w3lib resolves to a codec as browsers do; one it can't resolve is ignored.
     """
-    media_type = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    media_type = _media_type(content_type=response.headers.get(key="content-type", default=""))
     if (
         response.charset_encoding is not None
         or media_type not in ("", "text/html", "application/xhtml+xml")
@@ -172,17 +172,22 @@ def _decode_page(response: httpx.Response, content: bytes) -> str:
     declared = html_body_declared_encoding(html_body_str=content[:1024])
     if declared is None:
         return _decode_text(response=response, content=content)
-    return content.decode(declared, errors="replace")
+    return content.decode(encoding=declared, errors="replace")
+
+
+def _media_type(content_type: str) -> str:
+    """The media type of a Content-Type header, lowercased, without its parameters."""
+    return content_type.split(sep=";", maxsplit=1)[0].strip().lower()
 
 
 def _is_markdown(content_type: str) -> bool:
     """Whether a Content-Type header declares markdown (``text/markdown``)."""
-    return content_type.split(";", 1)[0].strip().lower() == "text/markdown"
+    return _media_type(content_type=content_type) == "text/markdown"
 
 
 def _body_looks_like_html(text: str) -> bool:
     """Whether a body served with no Content-Type opens (after a BOM and whitespace) like an HTML document."""
-    start = text.lstrip("﻿").lstrip()[:20].lower()
+    start = text.lstrip("\ufeff").lstrip()[:20].lower()
     return start.startswith(("<!doctype html", "<html"))
 
 
@@ -237,9 +242,9 @@ def _hiding_declaration(declaration: str) -> bool:
 
 def _is_hidden(tag: Tag) -> bool:
     """Whether Readability.js drops ``tag`` as invisible."""
-    if tag.has_attr("hidden") or tag.get("aria-hidden") == "true":
+    if tag.has_attr(key="hidden") or tag.get(key="aria-hidden") == "true":
         return True
-    return any(_hiding_declaration(declaration=d) for d in str(tag.get("style", "")).split(";"))
+    return any(_hiding_declaration(declaration=d) for d in str(tag.get(key="style", default="")).split(sep=";"))
 
 
 # Hidden page furniture expected to stay hidden (a collapsed menu, a closed dialog).
@@ -250,12 +255,12 @@ _PAGE_CHROME_ROLES = frozenset(
 
 
 def _is_page_chrome(tag: Tag) -> bool:
-    return tag.name in _PAGE_CHROME_TAGS or tag.get("role") in _PAGE_CHROME_ROLES
+    return tag.name in _PAGE_CHROME_TAGS or tag.get(key="role") in _PAGE_CHROME_ROLES
 
 
 def _text_length(html: Tag) -> int:
     """The length of the text in ``html``, whitespace collapsed."""
-    return len(" ".join(html.get_text(" ").split()))
+    return len(" ".join(html.get_text(separator=" ").split()))
 
 
 def _recover_hidden_content(html: str, url: str, content: str) -> str:
@@ -269,11 +274,10 @@ def _recover_hidden_content(html: str, url: str, content: str) -> str:
     soup = BeautifulSoup(markup=html, features="html.parser")
     larger = [
         tag
-        for tag in soup.find_all(_is_hidden)
+        for tag in soup.find_all(name=_is_hidden)
         # Outermost only: unhiding a container exposes what it holds.
         if not any(_is_hidden(tag=parent) for parent in tag.parents)
-        and not _is_page_chrome(tag=tag)
-        and not any(_is_page_chrome(tag=parent) for parent in tag.parents)
+        and not any(_is_page_chrome(tag=t) for t in [tag, *tag.parents])
         and _text_length(html=tag) > extracted
     ]
     if not larger:
@@ -281,7 +285,7 @@ def _recover_hidden_content(html: str, url: str, content: str) -> str:
     for tag in larger:
         del tag["hidden"]
         del tag["aria-hidden"]
-        tag["style"] = ";".join(d for d in str(tag.get("style", "")).split(";") if not _hiding_declaration(declaration=d))
+        tag["style"] = ";".join(d for d in str(tag.get(key="style", default="")).split(sep=";") if not _hiding_declaration(declaration=d))
     recovered = extract_article(html=str(soup), url=url)
     # None: the second run failed, so the first result stands.
     if recovered is not None and _text_length(html=BeautifulSoup(markup=recovered[0], features="html.parser")) > extracted:
@@ -299,7 +303,7 @@ _MARKDOWN_SPECIAL = re.compile(pattern=r"([\\`*_\[\]<>#&|~])")
 
 def _normalized(text: str) -> str:
     """``text`` as its casefolded words, one space apart, padded with spaces for whole-word containment tests."""
-    words = _WORD.findall(text.casefold())
+    words = _WORD.findall(string=text.casefold())
     return f" {' '.join(words)} " if words else ""
 
 
@@ -313,7 +317,7 @@ def _with_title(content: str, title: str) -> str:
     first = next((line for line in content.splitlines() if line.strip()), "")
     if not _normalized(text=title) or _normalized(text=title) in _normalized(text=first):
         return content
-    heading = _MARKDOWN_SPECIAL.sub(r"\\\1", title)
+    heading = _MARKDOWN_SPECIAL.sub(repl=r"\\\1", string=title)
     return f"# {heading}\n\n{content.lstrip()}"
 
 
@@ -362,7 +366,7 @@ def _run(
     output = subprocess.PIPE if capture else subprocess.DEVNULL
     try:
         return subprocess.run(
-            argv,
+            args=argv,
             input=stdin,
             stdout=output,
             stderr=output,

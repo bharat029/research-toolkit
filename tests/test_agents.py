@@ -15,7 +15,7 @@ def test_sources_are_every_tool_call_of_the_research_agent() -> None:
         ToolMessage(content="models", tool_call_id="1"),
         ToolMessage(content="info", tool_call_id="2"),
         AIMessage(content="The report"),
-        HumanMessage(content="The validator's feedback"),
+        HumanMessage(content="The critic's feedback"),
         AIMessage(content="", tool_calls=[call(name="model_info", args={"repo_id": "c/d"}, id="3")]),
         ToolMessage(content="info", tool_call_id="3"),
         AIMessage(content="The report again"),
@@ -27,7 +27,7 @@ def test_sources_are_every_tool_call_of_the_research_agent() -> None:
     ]
 
 
-def test_the_validator_reads_a_tool_output_page_by_page() -> None:
+def test_the_critic_reads_a_tool_output_page_by_page() -> None:
     read = _read_tool_output(outputs={"1": "line one\nline two"}, page_tokens=4)
     assert read.invoke(input={"tool_call_id": "1", "page": 2}) == "line two\n\n[page 2/2]"
     assert read.invoke(input={"tool_call_id": "1", "page": 3}) == "There is no page 3: this result has pages 1-2."

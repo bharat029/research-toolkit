@@ -2,14 +2,14 @@
 
 Each memory is a markdown file, ``<folder>/<name>.md``, with frontmatter: kind, description and the date it was saved.
 The supervisor reads memories and keeps the memories about the user (recall, remember, forget); after each answer a small
-agent saves the question, answer and sources as they are (save_research).
+agent saves the question, the answer and the tool calls it came from, as they are (save_research).
 """
 
 import json
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Literal
+from typing import Literal, cast
 
 import frontmatter
 from langchain.tools import BaseTool, ToolRuntime, tool
@@ -20,6 +20,7 @@ from research_toolkit.response import Source
 DEFAULT_FOLDER = Path(__file__).resolve().parents[2] / "memory"
 # The kinds remember writes; research_history memories are written by save_research.
 UserKind = Literal["preference", "hardware", "software"]
+MemoryKind = Literal[UserKind, "research_history"]
 
 
 @dataclass
@@ -36,9 +37,18 @@ def memory_file(folder: Path, name: str) -> Path:
     return folder / f"{slugify(text=name)}.md"
 
 
-def write_memory(folder: Path, name: str, kind: str, description: str, content: str) -> str:
-    """Write a memory file, replacing any memory of the same name; return its name."""
+def memory_kind(path: Path) -> MemoryKind:
+    return cast(MemoryKind, frontmatter.load(fd=path)["kind"])
+
+
+def write_memory(folder: Path, name: str, kind: MemoryKind, description: str, content: str) -> str:
+    """Write a memory file, replacing any memory of the same name and kind; return its name.
+
+    Raises ValueError if a memory of another kind has the name.
+    """
     path = memory_file(folder=folder, name=name)
+    if path.exists() and memory_kind(path=path) != kind:
+        raise ValueError(f"{path.stem!r} is a {memory_kind(path=path)} memory. Choose another name.")
     note = frontmatter.Post(
         content=content.strip(),
         kind=kind,
@@ -46,7 +56,7 @@ def write_memory(folder: Path, name: str, kind: str, description: str, content: 
         saved=date.today(),
     )
     folder.mkdir(parents=True, exist_ok=True)
-    path.write_text(frontmatter.dumps(post=note) + "\n", encoding="utf-8")
+    path.write_text(data=frontmatter.dumps(post=note) + "\n", encoding="utf-8")
     return path.stem
 
 
@@ -63,7 +73,7 @@ def research_note(answer: Answer) -> str:
 def memory_index(folder: Path) -> str:
     """One line per memory: ``name [kind] (saved date): description``."""
     lines = []
-    for path in sorted(folder.glob("*.md")):
+    for path in sorted(folder.glob(pattern="*.md")):
         note = frontmatter.load(fd=path)
         lines.append(
             f"{path.stem} [{note['kind']}] (saved {note['saved']}): {note['description']}"
@@ -104,25 +114,35 @@ def memory_tools(folder: Path) -> list[BaseTool]:
             description: One line saying briefly what the memory contains.
             content: The memory itself.
         """
-        return f"Remembered {write_memory(folder=folder, name=name, kind=kind, description=description, content=content)!r}."
+        try:
+            saved = write_memory(folder=folder, name=name, kind=kind, description=description, content=content)
+        except ValueError as e:
+            return str(e)
+        return f"Remembered {saved!r}."
 
     @tool(parse_docstring=True, error_on_invalid_docstring=True)
     def save_research(name: str, description: str, runtime: ToolRuntime[Answer]) -> str:
-        """Save the assistant's question, answer and sources, as they are, as a research_history memory,
-        replacing any memory of the same name.
+        """Save the question, the answer and the tool calls it came from, as they are, as a research_history
+        memory, replacing any memory of the same name.
 
         Args:
-            name: Lowercase words joined by hyphens. An older research_history memory's name replaces it.
+            name: Lowercase words joined by hyphens.
             description: One line saying briefly what was asked and what was found.
         """
         if runtime.context is None:
             return "There is no answer to save yet."
         content = research_note(answer=runtime.context)
-        return f"Saved {write_memory(folder=folder, name=name, kind='research_history', description=description, content=content)!r}."
+        try:
+            saved = write_memory(
+                folder=folder, name=name, kind="research_history", description=description, content=content
+            )
+        except ValueError as e:
+            return str(e)
+        return f"Saved {saved!r}."
 
     @tool(parse_docstring=True, error_on_invalid_docstring=True)
     def forget(name: str) -> str:
-        """Delete a memory.
+        """Delete a memory about the user.
 
         Args:
             name: The memory's name, as in the index.
@@ -130,6 +150,8 @@ def memory_tools(folder: Path) -> list[BaseTool]:
         path = memory_file(folder=folder, name=name)
         if not path.exists():
             return f"No memory is named {name!r}."
+        if memory_kind(path=path) == "research_history":
+            return f"{path.stem!r} is a research_history memory, which can't be forgotten."
         path.unlink()
         return f"Forgot {path.stem!r}."
 

@@ -1,5 +1,7 @@
+The critic found the following gaps or problems in your report.
+
 <feedback>
 {gaps}
 </feedback>
 
-The validator found these gaps or problems in your report. Research them, then write the whole report again.
+Research them, then share the updated report for review.

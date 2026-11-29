@@ -1,9 +1,12 @@
+import re
 from datetime import date
 from pathlib import Path
+from typing import get_args
 
 from langchain.tools import ToolRuntime
 
-from research_toolkit.memory import Answer, memory_index, memory_tools, read_memories
+from research_toolkit.memory import Answer, MemoryKind, memory_index, memory_tools, read_memories
+from research_toolkit.prompts import load_prompt
 from research_toolkit.response import Source
 
 
@@ -92,3 +95,32 @@ def test_read_memories_gives_each_named_note_in_full(tmp_path: Path) -> None:
     assert read_memories(folder=tmp_path, names=["answer-style", "user-hardware", "answer-style"]) == f"{style}\n\n{hardware}"
     assert read_memories(folder=tmp_path, names=["user-hardware", "no-such-note"]) == hardware
     assert read_memories(folder=tmp_path, names=[]) == "None."
+
+
+def test_a_save_never_replaces_a_memory_of_another_kind(tmp_path: Path) -> None:
+    save_research(folder=tmp_path, name="qwen-quants", description="d", answer=QWEN)
+    assert remember(folder=tmp_path, name="qwen-quants", kind="hardware", description="d", content="c") == (
+        "'qwen-quants' is a research_history memory. Choose another name."
+    )
+    remember(folder=tmp_path, name="user-hardware", kind="hardware", description="d", content="Mac mini.")
+    assert save_research(folder=tmp_path, name="user-hardware", description="d", answer=QWEN) == (
+        "'user-hardware' is a hardware memory. Choose another name."
+    )
+    assert memory_index(folder=tmp_path) == (
+        f"qwen-quants [research_history] (saved {date.today()}): d\n"
+        f"user-hardware [hardware] (saved {date.today()}): d"
+    )
+
+
+def test_forget_keeps_research_history(tmp_path: Path) -> None:
+    _, _, _, forget = memory_tools(folder=tmp_path)
+    save_research(folder=tmp_path, name="qwen-quants", description="d", answer=QWEN)
+    assert forget.invoke(input={"name": "qwen-quants"}) == (
+        "'qwen-quants' is a research_history memory, which can't be forgotten."
+    )
+    assert (tmp_path / "qwen-quants.md").exists()
+
+
+def test_memory_kinds_match_the_supervisor_prompt() -> None:
+    memory_block = load_prompt(name="supervisor").split(sep="<memory>")[1].split(sep="</memory>")[0]
+    assert set(re.findall(pattern=r"^- (\w+):", string=memory_block, flags=re.MULTILINE)) == set(get_args(MemoryKind))
