@@ -248,7 +248,6 @@ def list_models(
 ) -> str:
     """Search models on the Hugging Face Hub.
 
-    Model ids rarely say "MoE": to find mixture-of-experts models, use filter="moe" rather than search="MoE".
     There is no date filter. Sorting by "created_at" returns the latest uploads, mostly small personal
     experiments; for notable recent models, sort by "trending_score" and check each model's created_at.
 
@@ -256,9 +255,9 @@ def list_models(
     file sizes, parameter counts or the base model, call model_info on the id.
 
     Args:
-        search: Text the model id must contain, e.g. "Qwen3.6-35B-A3B".
-        author: Only models from this user or organization, e.g. "unsloth".
-        filter: Only models with this tag, e.g. "moe", "gguf", "license:apache-2.0".
+        search: Text the model id must contain, e.g. "Phi-4".
+        author: Only models from this user or organization, e.g. "microsoft".
+        filter: Only models with this tag, e.g. "gguf", "license:apache-2.0".
         pipeline_tag: Only models for this task, as the Hub names it.
         num_parameters: Only models whose total parameter count is in this range, e.g. "min:10B,max:40B",
             "min:6B" or "max:128B".
@@ -291,7 +290,7 @@ def model_info(repo_id: str) -> str:
     across all its parts).
 
     Args:
-        repo_id: The model id, e.g. "unsloth/Qwen3.6-35B-A3B-GGUF".
+        repo_id: The model id, e.g. "microsoft/phi-4".
     """
     try:
         m = HfApi().model_info(repo_id=repo_id, files_metadata=True, timeout=30)
@@ -329,7 +328,7 @@ def list_papers(query: str, limit: int = 5) -> str:
     summary (the abstract).
 
     Args:
-        query: What to search for, e.g. "speculative decoding".
+        query: What to search for, e.g. "mixture of experts routing".
         limit: Maximum number of papers to return.
     """
     try:
@@ -375,7 +374,7 @@ def paper_info(arxiv_id: str) -> str:
     Returns id, url, arxiv_url, title, authors, published_at, upvotes, summary (the abstract).
 
     Args:
-        arxiv_id: The paper's arXiv id, e.g. "2211.17192".
+        arxiv_id: The paper's arXiv id, e.g. "1706.03762".
     """
     try:
         result = HubPaper.model_validate(obj=HfApi().paper_info(id=arxiv_id)).model_dump(mode="json")
@@ -391,7 +390,7 @@ def read_paper(arxiv_id: str) -> str:
     Returns the paper as markdown, with its title as the first heading.
 
     Args:
-        arxiv_id: The paper's arXiv id, e.g. "2211.17192".
+        arxiv_id: The paper's arXiv id, e.g. "1706.03762".
     """
     url = f"https://arxiv.org/html/{arxiv_id}"
     try:

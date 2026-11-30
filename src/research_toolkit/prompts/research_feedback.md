@@ -4,4 +4,8 @@ The critic found the following gaps or problems in your report.
 {gaps}
 </feedback>
 
+<brief>
+{brief}
+</brief>
+
 Research them, then share the updated report for review.

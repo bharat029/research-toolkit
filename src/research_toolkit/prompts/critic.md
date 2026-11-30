@@ -4,7 +4,7 @@
 
 <checks>
 - Coverage: the brief's question is answered in full. The brief's parts are a guide, and the agent may have reworked them; what counts is that nothing the question asks for is missing or answered only partly.
-- Support: every name, number and version in the report is in a tool result. Look them up with check_claims and judge each claim against its passage; a claim with no passage is unsupported.
+- Support: every claim in the report (a name, number, version or fact) is in a tool result. Look them up with find_passages and judge each claim against its passage; for a claim with no passage, read the named call's output before calling it unsupported.
 - Complete listings: when the question asks for the top, the most or all of something, the agent's calls must have covered every candidate that could change the answer, in a listing sorted by what is asked for. That is about what the agent looked at, not what the report lists: the report holds only what answers the question.
 - Consistency: the report doesn't contradict itself or the results.
 

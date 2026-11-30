@@ -6,6 +6,7 @@ Tests marked node_readability run the real Readability.js under Node.js.
 
 import gzip
 import ipaddress
+import shutil
 import socket
 import zlib
 from collections.abc import Callable, Iterator
@@ -89,7 +90,7 @@ def web(monkeypatch: pytest.MonkeyPatch) -> FakeWeb:
     def factory(**kwargs: Any) -> httpx.Client:
         return real_client(transport=httpx.MockTransport(handler=fake.handle), **kwargs)
 
-    monkeypatch.setattr(target=fetch.httpx, name="Client", value=factory)
+    monkeypatch.setattr(target=httpx, name="Client", value=factory)
     monkeypatch.setattr(target=fetch, name="_resolve_host", value=fake.resolve)
     return fake
 
@@ -1062,7 +1063,7 @@ def fresh_probe() -> Iterator[None]:
 
 @pytest.mark.usefixtures("fresh_probe")
 def test_no_node_on_path(monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture) -> None:
-    monkeypatch.setattr(target=fetch.shutil, name="which", value=lambda cmd: None)
+    monkeypatch.setattr(target=shutil, name="which", value=lambda cmd: None)
     assert fetch.extract_article(html=ARTICLE_HTML, url=PAGE) is None
     assert "Node.js was not found on PATH" in caplog.text
 

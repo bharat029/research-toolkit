@@ -17,7 +17,7 @@ def remember(folder: Path, name: str, kind: str, description: str, content: str)
 
 def save_research(folder: Path, name: str, description: str, answer: Answer | None) -> str:
     recall, remember, save_research, forget = memory_tools(folder=folder)
-    runtime = ToolRuntime(state={}, context=answer, config={}, stream_writer=None, tool_call_id="1", store=None)
+    runtime = ToolRuntime(state={}, context=answer, config={}, stream_writer=lambda chunk: None, tool_call_id="1", store=None)
     return save_research.invoke(input={"name": name, "description": description, "runtime": runtime})
 
 
@@ -123,4 +123,4 @@ def test_forget_keeps_research_history(tmp_path: Path) -> None:
 
 def test_memory_kinds_match_the_supervisor_prompt() -> None:
     memory_block = load_prompt(name="supervisor").split(sep="<memory>")[1].split(sep="</memory>")[0]
-    assert set(re.findall(pattern=r"^- (\w+):", string=memory_block, flags=re.MULTILINE)) == set(get_args(MemoryKind))
+    assert set(re.findall(pattern=r"^- (\w+):", string=memory_block, flags=re.MULTILINE)) == set(get_args(tp=MemoryKind))

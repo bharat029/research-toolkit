@@ -17,15 +17,17 @@ class ResearchAgentResponse(BaseModel):
     """The answer to the user's question."""
 
     response: str = Field(
-        description="The answer to the question, from the research report only, with no citations in the text."
+        description="The answer to the question above."
     )
 
 
 def sources(messages: list[AnyMessage]) -> list[Source]:
-    """Every tool call in a research agent's messages: the sources of its report."""
+    """Every tool call in a research agent's messages but read_tool_result's (it pages a call already listed): the sources
+    of its report."""
     return [
         Source(tool=call["name"], args=call["args"])
         for m in messages
         if isinstance(m, AIMessage)
         for call in m.tool_calls
+        if call["name"] != "read_tool_result"
     ]

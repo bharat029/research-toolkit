@@ -26,7 +26,7 @@ from langgraph.graph.message import add_messages
 from langgraph.graph.state import CompiledStateGraph
 from langgraph.types import Send
 from pydantic import BaseModel, Field
-from research_toolkit.claims import claim_checker
+from research_toolkit.passages import passage_finder
 from research_toolkit.memory import DEFAULT_FOLDER as DEFAULT_MEMORY_FOLDER
 from research_toolkit.memory import Answer, memory_index, memory_tools, read_memories
 from research_toolkit.prompts import PromptName, load_prompt
@@ -53,10 +53,12 @@ SUPERVISOR_STEPS = 10
 AGENT_STEPS = 25
 # Rounds of critic feedback the subagent improves its report on; the verdict after the last one goes up as is.
 FEEDBACK_ROUNDS = 3
-# Claim-checker calls in flight at once, on groot-fan's free slots (the critic and supervisor hold two of 32).
-CHECKER_CONCURRENCY = 24
-# Each research subagent's system prompt and tools, and which of the tools can return results long enough to page.
-SUBAGENTS: dict[str, tuple[PromptName, list[BaseTool]]] = {
+# Passage-finder calls in flight at once, on groot-fan's free slots (slots 0-3 are pinned to the supervisor, research
+# subagent, critic and saver).
+FINDER_CONCURRENCY = 24
+AgentName = Literal["web", "hub", "papers"]
+# Each research subagent's system prompt and tools.
+SUBAGENTS: dict[AgentName, tuple[PromptName, list[BaseTool]]] = {
     "web": ("web_agent", [web_search, extract_page]),
     "hub": ("hub_agent", [list_models, model_info]),
     "papers": (
@@ -64,20 +66,15 @@ SUBAGENTS: dict[str, tuple[PromptName, list[BaseTool]]] = {
         [list_papers, paper_info, list_daily_papers, read_paper],
     ),
 }
-LONG_RESULT_TOOLS = [
-    "extract_page",
-    "list_models",
-    "list_papers",
-    "list_daily_papers",
-    "read_paper",
-]
+# The tools that can return results long enough to page.
+LONG_RESULT_TOOLS = [t.name for t in [extract_page, list_models, list_papers, list_daily_papers, read_paper]]
 
 
 class Route(BaseModel):
     """Send the user's question to one research agent."""
 
-    agent: Literal["web", "hub", "papers"] = Field(
-        description="The research agent whose tools can answer the question."
+    agent: AgentName = Field(
+        description="The research agent you chose."
     )
     brief: str = Field(
         description="The question in full, its parts, and what memory gives for it, as the brief section says."
@@ -85,19 +82,19 @@ class Route(BaseModel):
 
 
 class Memory(BaseModel):
-    """Give the memories the next steps need."""
+    """Give the memories that bear on the question."""
 
     names: list[str] = Field(
-        description="The names of the memories the question needs, as in the index; empty if none."
+        description="The names of the memories that bear on the question, as in the index; empty if none."
     )
 
 
 class Verdict(BaseModel):
     """Give your verdict on the report."""
 
-    satisfied: bool = Field(description="True only when you found no gaps.")
+    satisfied: bool = Field(description="As the verdict section says.")
     gaps: list[str] = Field(
-        description="One line per gap: what is missing or wrong, and what to look up."
+        description="The gaps, as the verdict section says."
     )
 
 
@@ -114,7 +111,7 @@ Exchange = list[ResearchReport | Verdict]
 class ResearchInput(TypedDict):
     """What the supervisor sends a research subagent."""
 
-    agent: str
+    agent: AgentName
     brief: str
 
 
@@ -334,25 +331,31 @@ def create_research_agent(
 
     def research(state: ResearchState) -> dict[str, Any]:
         """A subagent run: the brief first, then the critic's feedback added to its conversation each round."""
-        if "research_messages" not in state:
+        first = "research_messages" not in state
+        if first:
             history: list[AnyMessage] = []
             task = HumanMessage(content=state["brief"])
         else:
             history = state["research_messages"]
             gaps = "\n".join(f"- {gap}" for gap in state["gaps"])
             task = HumanMessage(
-                content=load_prompt(name="research_feedback").format(gaps=gaps)
+                content=load_prompt(name="research_feedback").format(gaps=gaps, brief=state["brief"])
             )
         result = subagents[state["agent"]].invoke(
             input={"messages": [*history, task]},
             config={"recursion_limit": AGENT_STEPS},
         )
         report = result["messages"][-1].text
-        return {
+        update: dict[str, Any] = {
             "research_messages": result["messages"],
             "report": report,
+            "sources": sources(messages=result["messages"]),
             "exchange": [ResearchReport(report=report)],
         }
+        if first:
+            # The critic counts its rounds from here.
+            update["rounds"] = 0
+        return update
 
     def critique(state: ResearchState, config: RunnableConfig) -> dict[str, Any]:
         """The critic checks the report against the brief and the subagent's tool calls."""
@@ -373,11 +376,11 @@ def create_research_agent(
             model=critic_llm,
             tools=[
                 _read_tool_output(outputs=outputs, page_tokens=long_results.page_tokens),
-                claim_checker(
+                passage_finder(
                     outputs=outputs,
-                    checker=extractor,
+                    finder=extractor,
                     page_tokens=long_results.page_tokens,
-                    max_concurrency=CHECKER_CONCURRENCY,
+                    max_concurrency=FINDER_CONCURRENCY,
                 ),
             ],
             system_prompt=critic_prompt,
@@ -402,8 +405,7 @@ def create_research_agent(
         )
         return {
             "gaps": [] if verdict.satisfied else verdict.gaps,
-            "rounds": state.get("rounds", 0) + 1,
-            "sources": sources(messages=messages),
+            "rounds": state["rounds"] + 1,
             "exchange": [verdict],
         }
 
