@@ -13,13 +13,12 @@ PromptName = Literal[
     "finder_page",
     "hub_agent",
     "papers_agent",
+    "research_brief",
     "research_feedback",
     "research_save",
     "research_save_task",
     "supervisor",
-    "supervisor_answer",
-    "supervisor_memory",
-    "supervisor_route",
+    "supervisor_index",
     "web_agent",
 ]
 

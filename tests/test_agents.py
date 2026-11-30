@@ -40,8 +40,8 @@ def test_the_critic_reads_a_tool_output_page_by_page() -> None:
     assert read.invoke(input={"tool_call_id": "9"}) == "No tool call has the id '9'."
 
 
-def test_agent_names_match_the_subagents_and_the_route_prompt() -> None:
-    agents_block = load_prompt(name="supervisor_route").split(sep="<agents>")[1].split(sep="</agents>")[0]
+def test_agent_names_match_the_subagents_and_the_supervisor_prompt() -> None:
+    research_block = load_prompt(name="supervisor").split(sep="<research>")[1].split(sep="</research>")[0]
     names = set(get_args(tp=AgentName))
     assert set(SUBAGENTS) == names
-    assert set(re.findall(pattern=r"^- (\w+):", string=agents_block, flags=re.MULTILINE)) == names
+    assert set(re.findall(pattern=r"^- (\w+):", string=research_block, flags=re.MULTILINE)) == names

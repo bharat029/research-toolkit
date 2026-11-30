@@ -1,34 +1,44 @@
-"""The research agent: a supervisor that keeps the memory and routes each question to one research subagent, whose
-report a critic checks, round by round, before the supervisor answers.
+"""The research agent: a supervisor agent that keeps the memory, sends each question to one research subagent through
+its research tool (a critic checks the subagent's report, round by round), and answers; then the research is saved.
 
-    memory -> route -> research (subagent <-> critic, up to 3 rounds) -> answer -> save
+    supervisor (recall, remember, forget, research: subagent <-> critic, up to 3 rounds) -> save
 """
 
 import json
 import operator
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, Literal, TypedDict, get_args
+from uuid import uuid4
 
-from langchain.agents import create_agent
+from langchain.agents import AgentState, create_agent
+from langchain.agents.middleware import after_agent, before_agent
+from langchain.agents.middleware.types import OmitFromInput
 from langchain.messages import (
     AIMessage,
     AnyMessage,
     HumanMessage,
-    SystemMessage,
+    RemoveMessage,
     ToolMessage,
 )
-from langchain.tools import BaseTool, tool
+from langchain.tools import BaseTool, ToolRuntime, tool
 from langchain_core.runnables import RunnableConfig
 from langchain_llama_cpp import ChatLlama
 from langgraph.graph import END, START, StateGraph
-from langgraph.graph.message import add_messages
+from langgraph.graph.message import REMOVE_ALL_MESSAGES
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Send
+from langgraph.runtime import Runtime
+from langgraph.types import Command
 from pydantic import BaseModel, Field
 from research_toolkit.passages import passage_finder
 from research_toolkit.memory import DEFAULT_FOLDER as DEFAULT_MEMORY_FOLDER
-from research_toolkit.memory import Answer, memory_index, memory_tools, read_memories
+from research_toolkit.memory import (
+    Research,
+    UserKind,
+    memory_index,
+    memory_tools,
+    read_memories,
+)
 from research_toolkit.prompts import PromptName, load_prompt
 from research_toolkit.response import ResearchAgentResponse, Source, sources
 from research_toolkit.scratchpad import (
@@ -49,7 +59,11 @@ from research_toolkit.tools import (
     web_search,
 )
 
-SUPERVISOR_STEPS = 10
+SUPERVISOR_STEPS = 25
+# Every model call's cap on generated tokens, thinking included.
+MAX_TOKENS = 32_768
+# The id prefix of the memory index message put before each question.
+MEMORY_INDEX_ID = "memory-index"
 AGENT_STEPS = 25
 # Rounds of critic feedback the subagent improves its report on; the verdict after the last one goes up as is.
 FEEDBACK_ROUNDS = 3
@@ -67,35 +81,17 @@ SUBAGENTS: dict[AgentName, tuple[PromptName, list[BaseTool]]] = {
     ),
 }
 # The tools that can return results long enough to page.
-LONG_RESULT_TOOLS = [t.name for t in [extract_page, list_models, list_papers, list_daily_papers, read_paper]]
-
-
-class Route(BaseModel):
-    """Send the user's question to one research agent."""
-
-    agent: AgentName = Field(
-        description="The research agent you chose."
-    )
-    brief: str = Field(
-        description="The question in full, its parts, and what memory gives for it, as the brief section says."
-    )
-
-
-class Memory(BaseModel):
-    """Give the memories that bear on the question."""
-
-    names: list[str] = Field(
-        description="The names of the memories that bear on the question, as in the index; empty if none."
-    )
+LONG_RESULT_TOOLS = [
+    t.name
+    for t in [extract_page, list_models, list_papers, list_daily_papers, read_paper]
+]
 
 
 class Verdict(BaseModel):
     """Give your verdict on the report."""
 
     satisfied: bool = Field(description="As the verdict section says.")
-    gaps: list[str] = Field(
-        description="The gaps, as the verdict section says."
-    )
+    gaps: list[str] = Field(description="The gaps, as the verdict section says.")
 
 
 class ResearchReport(BaseModel):
@@ -113,6 +109,10 @@ class ResearchInput(TypedDict):
 
     agent: AgentName
     brief: str
+    # The content of the memories the supervisor named, as the research agent gets them after the brief: research_history
+    # memories as leads, memories about the user as memories. The critic sees neither.
+    leads: str
+    memories: str
 
 
 class ResearchState(ResearchInput):
@@ -128,27 +128,18 @@ class ResearchState(ResearchInput):
     exchange: Annotated[Exchange, operator.add]
 
 
-class SupervisorInput(TypedDict):
-    """The chat with the user."""
+class SupervisorState(AgentState[ResearchAgentResponse]):
+    """The supervisor agent's state: the chat, the current question, and its research, cleared when the question comes
+    in and set by the research tool."""
 
-    messages: Annotated[list[AnyMessage], add_messages]
-
-
-class SupervisorState(SupervisorInput):
-    """The chat with the user, and the supervisor's work on the current question. Each key past the input is set by a
-    step before the steps that read it."""
-
-    # The user's latest message, set by the memory step.
-    question: str
-    # The memories the memory step named for the question, in full, for the route and answer steps.
-    memory: str
-    route: Route
-    report: str
-    gaps: list[str]
-    sources: list[Source]
+    # The user's latest message, set when it comes in.
+    question: Annotated[str, OmitFromInput]
+    # The research, empty when the supervisor answered without it.
+    report: Annotated[str, OmitFromInput]
+    gaps: Annotated[list[str], OmitFromInput]
+    sources: Annotated[list[Source], OmitFromInput]
     # The current question's research exchange, as the research subgraph ends it.
-    exchange: Exchange
-    structured_response: ResearchAgentResponse
+    exchange: Annotated[Exchange, OmitFromInput]
 
 
 def _read_tool_output(outputs: dict[str, str], page_tokens: int) -> BaseTool:
@@ -177,19 +168,19 @@ def create_research_agent(
     # Every agent runs on the same entry, so nothing swaps models, each on a llama-server slot of its own: agents
     # sharing a slot take over each other's cache and re-prefill from zero. Thinking counts towards max_tokens.
     def llm(
-        max_tokens: int = 10_240, thinking: bool = True, slot: int | None = None
+        thinking: bool = True,
+        slot: int | None = None,
     ) -> ChatLlama:
         return ChatLlama(
             model=model,
-            max_tokens=max_tokens,
+            max_tokens=MAX_TOKENS,
             chat_template_kwargs={"enable_thinking": thinking},
             id_slot=slot,
         )
 
     supervisor_llm = llm(slot=0)
     research_llm = llm(slot=1)
-    # The critic thinks through every claim and its passage before its verdict.
-    critic_llm = llm(max_tokens=32_768, slot=2)
+    critic_llm = llm(slot=2)
     saver_llm = llm(slot=3)
     # The extractor's calls run in parallel on whichever of groot-fan's 32 slots are free, without thinking.
     extractor = llm(thinking=False)
@@ -202,16 +193,6 @@ def create_research_agent(
     today = date.today().isoformat()
 
     recall, remember, save_research, forget = memory_tools(folder=memory_folder)
-    supervisor_prompt = load_prompt(name="supervisor").format(today=today)
-    memory_agent = create_agent(
-        model=supervisor_llm,
-        tools=[recall, remember, forget],
-        system_prompt=supervisor_prompt,
-        response_format=Memory,
-        name="Supervisor",
-    )
-    router = supervisor_llm.with_structured_output(schema=Route)
-    answerer = supervisor_llm.with_structured_output(schema=ResearchAgentResponse)
 
     subagents = {
         name: create_agent(
@@ -229,95 +210,57 @@ def create_research_agent(
         model=saver_llm,
         tools=[save_research],
         system_prompt=load_prompt(name="research_save"),
-        context_schema=Answer,
+        context_schema=Research,
         name="Research saver",
     )
 
-    # --- The supervisor ---------------------------------------------------------------------------------------
+    # --- The supervisor's hooks -------------------------------------------------------------------------------
 
-    def memory(state: SupervisorState) -> dict[str, Any]:
-        """Step 1: the supervisor picks the memories the question needs and updates the memories about the user."""
-        # The user's latest message is the question this run answers.
-        question = [m for m in state["messages"] if isinstance(m, HumanMessage)][-1].text
-        task = HumanMessage(
-            content=load_prompt(name="supervisor_memory").format(
-                index=memory_index(folder=memory_folder),
-                question=question,
-            )
-        )
-        result = memory_agent.invoke(
-            input={"messages": [*state["messages"], task]},
-            config={"recursion_limit": SUPERVISOR_STEPS},
-        )
-        names = Memory.model_validate(obj=result["structured_response"]).names
+    @before_agent(state_schema=SupervisorState)
+    def clear_research(state: SupervisorState, runtime: Runtime) -> dict[str, Any]:
+        """When a question comes in: keep it in state, and clear the last question's research, so it isn't taken for
+        this one's."""
         return {
-            "question": question,
-            "memory": read_memories(folder=memory_folder, names=names),
+            "question": state["messages"][-1].text,
+            "report": "",
+            "gaps": [],
+            "sources": [],
+            "exchange": [],
         }
 
-    def route(state: SupervisorState) -> dict[str, Any]:
-        """Step 2: the supervisor picks one research agent and writes its brief."""
-        task = HumanMessage(
-            content=load_prompt(name="supervisor_route").format(
-                question=state["question"],
-                memory=state["memory"],
-            )
+    @before_agent(state_schema=SupervisorState)
+    def add_memory_index(state: SupervisorState, runtime: Runtime) -> dict[str, Any]:
+        """When a question comes in: put the memory index, as it is now, just before the question, and take out the
+        index given with an earlier question."""
+        *history, question = state["messages"]
+        index = HumanMessage(
+            content=load_prompt(name="supervisor_index").format(
+                index=memory_index(folder=memory_folder)
+            ),
+            id=f"{MEMORY_INDEX_ID}-{uuid4()}",
         )
+        kept = [m for m in history if not (m.id or "").startswith(MEMORY_INDEX_ID)]
+        # The chat is rebuilt in order: earlier turns, the index, then the question.
         return {
-            "route": router.invoke(
-                input=[
-                    SystemMessage(content=supervisor_prompt),
-                    *state["messages"],
-                    task,
-                ]
-            )
+            "messages": [RemoveMessage(id=REMOVE_ALL_MESSAGES), *kept, index, question]
         }
 
-    def send_research(state: SupervisorState) -> Send:
-        # Only the agent and the brief go to the research: none of the chat with the user.
-        return Send(
-            node="research",
-            arg={"agent": state["route"].agent, "brief": state["route"].brief},
-        )
-
-    def answer(state: SupervisorState) -> dict[str, Any]:
-        """Step 3: the supervisor answers the user from the reviewed report, naming any gaps still open."""
-        gaps = "\n".join(f"- {gap}" for gap in state["gaps"]) or "None."
-        task = HumanMessage(
-            content=load_prompt(name="supervisor_answer").format(
-                question=state["question"],
-                memory=state["memory"],
-                report=state["report"],
-                gaps=gaps,
-            )
-        )
-        # with_structured_output is typed as returning any model or a dict; this one returns a ResearchAgentResponse.
-        response = ResearchAgentResponse.model_validate(
-            obj=answerer.invoke(
-                input=[
-                    SystemMessage(content=supervisor_prompt),
-                    *state["messages"],
-                    task,
-                ]
-            )
-        )
-        return {
-            "structured_response": response,
-            "messages": [AIMessage(content=response.response)],
-        }
-
-    def save(state: SupervisorState) -> dict[str, Any]:
-        """After the answer: save the question, answer and sources as they are, under a name the saver picks."""
-        saved = Answer(
+    @after_agent(state_schema=SupervisorState)
+    def save(state: SupervisorState, runtime: Runtime) -> None:
+        """After the answer: save the question, the report, its open gaps and sources as they are, under a name the
+        saver picks. An answer given without research is not saved."""
+        if not state["report"]:
+            return None
+        saved = Research(
             question=state["question"],
-            response=state["structured_response"].response,
+            report=state["report"],
+            gaps=state["gaps"],
             sources=state["sources"],
         )
         task = HumanMessage(
             content=load_prompt(name="research_save_task").format(
                 index=memory_index(folder=memory_folder),
                 question=saved.question,
-                answer=saved.response,
             )
         )
         saver.invoke(
@@ -325,21 +268,29 @@ def create_research_agent(
             config={"recursion_limit": AGENT_STEPS},
             context=saved,
         )
-        return {}
 
     # --- The research: a subagent and the critic --------------------------------------------------------------
 
     def research(state: ResearchState) -> dict[str, Any]:
-        """A subagent run: the brief first, then the critic's feedback added to its conversation each round."""
+        """A subagent run: the brief, leads and memories first, then the critic's feedback added to its conversation each
+        round."""
         first = "research_messages" not in state
         if first:
             history: list[AnyMessage] = []
-            task = HumanMessage(content=state["brief"])
+            task = HumanMessage(
+                content=load_prompt(name="research_brief").format(
+                    brief=state["brief"],
+                    leads=state["leads"],
+                    memories=state["memories"],
+                )
+            )
         else:
             history = state["research_messages"]
             gaps = "\n".join(f"- {gap}" for gap in state["gaps"])
             task = HumanMessage(
-                content=load_prompt(name="research_feedback").format(gaps=gaps, brief=state["brief"])
+                content=load_prompt(name="research_feedback").format(
+                    gaps=gaps, brief=state["brief"]
+                )
             )
         result = subagents[state["agent"]].invoke(
             input={"messages": [*history, task]},
@@ -375,7 +326,10 @@ def create_research_agent(
         critic = create_agent(
             model=critic_llm,
             tools=[
-                _read_tool_output(outputs=outputs, page_tokens=long_results.page_tokens),
+                _read_tool_output(
+                    outputs=outputs,
+                    page_tokens=long_results.page_tokens,
+                ),
                 passage_finder(
                     outputs=outputs,
                     finder=extractor,
@@ -425,20 +379,67 @@ def create_research_agent(
         path_map=["research", END],
     )
 
-    graph = StateGraph(state_schema=SupervisorState, input_schema=SupervisorInput)
-    graph.add_node(node=memory)
-    graph.add_node(node=route)
-    graph.add_node(node="research", action=research_graph.compile())
-    graph.add_node(node=answer)
-    graph.add_node(node=save)
-    graph.add_edge(start_key=START, end_key="memory")
-    graph.add_edge(start_key="memory", end_key="route")
-    graph.add_conditional_edges(
-        source="route",
-        path=send_research,
-        path_map=["research"],
+    researcher = research_graph.compile(name="Research")
+
+    # --- The supervisor ---------------------------------------------------------------------------------------
+
+    @tool(
+        name_or_callable="research",
+        parse_docstring=True,
+        error_on_invalid_docstring=True,
     )
-    graph.add_edge(start_key="research", end_key="answer")
-    graph.add_edge(start_key="answer", end_key="save")
-    graph.add_edge(start_key="save", end_key=END)
-    return graph.compile(name="Research Agent")
+    def research_tool(
+        agent: AgentName, brief: str, memories: list[str], runtime: ToolRuntime
+    ) -> Command:
+        """Send the question to one research agent with its brief and the memories you name.
+
+        Returns the reviewed report and any gaps still open.
+
+        Args:
+            agent: The research agent, as the research section lists them.
+            brief: The brief, as the brief section says.
+            memories: The names of the memories to send with the brief, as in the index and the brief section says.
+        """
+        # The named memories' content goes to the research agent as saved, split by kind; none of the chat with the user
+        # goes to the research.
+        result = researcher.invoke(
+            input={
+                "agent": agent,
+                "brief": brief,
+                "leads": read_memories(
+                    folder=memory_folder, names=memories, kinds={"research_history"}
+                ),
+                "memories": read_memories(
+                    folder=memory_folder, names=memories, kinds=set(get_args(UserKind))
+                ),
+            },
+            config={**runtime.config, "recursion_limit": AGENT_STEPS},
+        )
+        gaps = "\n".join(f"- {gap}" for gap in result["gaps"]) or "None."
+        reply = f"<report>\n{result['report']}\n</report>\n\n<open_gaps>\n{gaps}\n</open_gaps>"
+        return Command(
+            update={
+                "report": result["report"],
+                "gaps": result["gaps"],
+                "sources": result["sources"],
+                "exchange": result["exchange"],
+                "messages": [
+                    ToolMessage(
+                        content=reply,
+                        tool_call_id=runtime.tool_call_id,
+                        name="research",
+                    )
+                ],
+            }
+        )
+
+    supervisor = create_agent(
+        model=supervisor_llm,
+        tools=[recall, remember, forget, research_tool],
+        system_prompt=load_prompt(name="supervisor").format(today=today),
+        middleware=[clear_research, add_memory_index, save],
+        response_format=ResearchAgentResponse,
+        state_schema=SupervisorState,
+        name="Research Agent",
+    )
+    return supervisor.with_config(recursion_limit=SUPERVISOR_STEPS)
