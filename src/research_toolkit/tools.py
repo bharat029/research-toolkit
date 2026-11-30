@@ -259,7 +259,7 @@ def list_models(
         search: Text the model id must contain, e.g. "Qwen3.6-35B-A3B".
         author: Only models from this user or organization, e.g. "unsloth".
         filter: Only models with this tag, e.g. "moe", "gguf", "license:apache-2.0".
-        pipeline_tag: Only models for this task, e.g. "text-generation".
+        pipeline_tag: Only models for this task, as the Hub names it.
         num_parameters: Only models whose total parameter count is in this range, e.g. "min:10B,max:40B",
             "min:6B" or "max:128B".
         sort: Sort by this field, highest or newest first.
