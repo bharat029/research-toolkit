@@ -181,7 +181,7 @@ def create_research_agent(
     supervisor_llm = llm(slot=0)
     research_llm = llm(slot=1)
     critic_llm = llm(slot=2)
-    saver_llm = llm(slot=3)
+    saver_llm = llm(thinking=False, slot=3)
     # The extractor's calls run in parallel on whichever of groot-fan's 32 slots are free, without thinking.
     extractor = llm(thinking=False)
     scratchpad = scratchpad or FolderScratchpad()
