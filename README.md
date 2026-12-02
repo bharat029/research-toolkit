@@ -74,7 +74,7 @@ print(result["report"], result["gaps"], result["sources"])
 
 ## Prompts
 
-Every prompt the agents use is a markdown file in [`src/research_toolkit/prompts/`](src/research_toolkit/prompts/), readable on its own: the system prompts (`supervisor.md`, `web_agent.md`, `hub_agent.md`, `papers_agent.md`, `critic.md`, `research_save.md`, `extractor.md`, `finder.md`) and the task messages (the other files). `{placeholders}` are filled in at run time.
+Every prompt the agents use is a markdown file in [`src/research_toolkit/prompts/`](src/research_toolkit/prompts/), readable on its own. [Its README](src/research_toolkit/prompts/README.md) lists each one: which agent gets it, when, and what it holds.
 
 ## Tests
 

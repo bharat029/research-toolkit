@@ -6,5 +6,6 @@ from research_toolkit.prompts import PromptName
 
 
 def test_prompt_names_match_the_prompt_files() -> None:
-    files = {path.stem for path in Path(prompts.__file__).parent.glob(pattern="*.md")}
+    # README.md is the folder's table of contents, not a prompt.
+    files = {path.stem for path in Path(prompts.__file__).parent.glob(pattern="*.md")} - {"README"}
     assert set(get_args(tp=PromptName)) == files
