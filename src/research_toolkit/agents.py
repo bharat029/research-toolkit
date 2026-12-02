@@ -8,7 +8,7 @@ import json
 import operator
 from datetime import date
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypedDict, get_args
+from typing import Annotated, Any, Literal, TypedDict
 from uuid import uuid4
 
 from langchain.agents import AgentState, create_agent
@@ -34,7 +34,6 @@ from research_toolkit.passages import passage_finder
 from research_toolkit.memory import DEFAULT_FOLDER as DEFAULT_MEMORY_FOLDER
 from research_toolkit.memory import (
     Research,
-    UserKind,
     memory_index,
     memory_tools,
     read_memories,
@@ -95,9 +94,10 @@ class Verdict(BaseModel):
 
 
 class ResearchReport(BaseModel):
-    """One report the research subagent gave the critic."""
+    """Hand your report and comments to the critic."""
 
-    report: str
+    report: str = Field(description="As the report section says.")
+    comments: str = Field(description="As the comments section says.")
 
 
 # The research subagent and the critic in turn: each report, then the critic's verdict on it.
@@ -109,10 +109,9 @@ class ResearchInput(TypedDict):
 
     agent: AgentName
     brief: str
-    # The content of the memories the supervisor named, as the research agent gets them after the brief: research_history
-    # memories as leads, memories about the user as memories. The critic sees neither.
+    # The content of the research_history memories the supervisor named, as the research agent gets them after the
+    # brief. The critic doesn't see them.
     leads: str
-    memories: str
 
 
 class ResearchState(ResearchInput):
@@ -121,6 +120,8 @@ class ResearchState(ResearchInput):
 
     research_messages: list[AnyMessage]
     report: str
+    # The subagent's comments on its report, for the critic only.
+    comments: str
     gaps: list[str]
     rounds: int
     sources: list[Source]
@@ -200,6 +201,7 @@ def create_research_agent(
             tools=tools,
             system_prompt=load_prompt(name=prompt).format(today=today),
             middleware=[long_results],
+            response_format=ResearchReport,
             name=f"{name} agent",
         )
         for name, (prompt, tools) in SUBAGENTS.items()
@@ -272,8 +274,7 @@ def create_research_agent(
     # --- The research: a subagent and the critic --------------------------------------------------------------
 
     def research(state: ResearchState) -> dict[str, Any]:
-        """A subagent run: the brief, leads and memories first, then the critic's feedback added to its conversation each
-        round."""
+        """A subagent run: the brief and leads first, then the critic's feedback added to its conversation each round."""
         first = "research_messages" not in state
         if first:
             history: list[AnyMessage] = []
@@ -281,7 +282,6 @@ def create_research_agent(
                 content=load_prompt(name="research_brief").format(
                     brief=state["brief"],
                     leads=state["leads"],
-                    memories=state["memories"],
                 )
             )
         else:
@@ -296,12 +296,13 @@ def create_research_agent(
             input={"messages": [*history, task]},
             config={"recursion_limit": AGENT_STEPS},
         )
-        report = result["messages"][-1].text
+        reply = ResearchReport.model_validate(obj=result["structured_response"])
         update: dict[str, Any] = {
             "research_messages": result["messages"],
-            "report": report,
+            "report": reply.report,
+            "comments": reply.comments,
             "sources": sources(messages=result["messages"]),
-            "exchange": [ResearchReport(report=report)],
+            "exchange": [reply],
         }
         if first:
             # The critic counts its rounds from here.
@@ -345,6 +346,7 @@ def create_research_agent(
             content=load_prompt(name="critic_task").format(
                 brief=state["brief"],
                 report=state["report"],
+                comments=state["comments"],
                 calls="\n".join(
                     f"{c['id']}: {c['name']}({json.dumps(obj=c['args'], ensure_ascii=False)})"
                     for c in calls
@@ -389,28 +391,25 @@ def create_research_agent(
         error_on_invalid_docstring=True,
     )
     def research_tool(
-        agent: AgentName, brief: str, memories: list[str], runtime: ToolRuntime
+        agent: AgentName, brief: str, leads: list[str], runtime: ToolRuntime
     ) -> Command:
-        """Send the question to one research agent with its brief and the memories you name.
+        """Send the question to one research agent with its brief and the leads you name.
 
         Returns the reviewed report and any gaps still open.
 
         Args:
             agent: The research agent, as the research section lists them.
             brief: The brief, as the brief section says.
-            memories: The names of the memories to send with the brief, as in the index and the brief section says.
+            leads: The names of the research_history memories to send with the brief, as in the index and the brief section says.
         """
-        # The named memories' content goes to the research agent as saved, split by kind; none of the chat with the user
-        # goes to the research.
+        # The named research_history memories' content goes to the research agent as saved; none of the chat with the
+        # user goes to the research.
         result = researcher.invoke(
             input={
                 "agent": agent,
                 "brief": brief,
                 "leads": read_memories(
-                    folder=memory_folder, names=memories, kinds={"research_history"}
-                ),
-                "memories": read_memories(
-                    folder=memory_folder, names=memories, kinds=set(get_args(UserKind))
+                    folder=memory_folder, names=leads, kinds={"research_history"}
                 ),
             },
             config={**runtime.config, "recursion_limit": AGENT_STEPS},

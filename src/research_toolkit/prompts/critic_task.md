@@ -6,12 +6,16 @@
 {report}
 </report>
 
+<comments>
+{comments}
+</comments>
+
 <tool_calls>
 {calls}
 </tool_calls>
 
 <task>
-Check the report above against its brief and the tool results. Each line in tool_calls is one call the research agent made, as
+Check the report above against its brief and the tool results. The comments are the agent's notes to you on its report. Each line in tool_calls is one call the research agent made, as
 
 ```
 id: tool(arguments)
