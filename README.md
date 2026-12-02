@@ -6,13 +6,26 @@ Built with LangChain and LangGraph, for llama.cpp's `llama-server`.
 
 ## How it works
 
+```mermaid
+flowchart TD
+    Q["Your question"] --> I["Before the supervisor runs:<br/>the memory index is put just before the question"]
+    M[("memory/<br/>preference · hardware · software · research_history")]
+    M -. "index" .-> I
+    I --> S["Supervisor<br/>tools: recall, remember, forget, research"]
+    S -. "recall, remember, forget" .-> M
+    S -- "brief: the question, with preferences, hardware and software worked in,<br/>and its parts; names earlier research as leads" --> R
+    M -. "leads: the named research_history memories" .-> R
+    subgraph RT ["research tool"]
+        R["Research agent<br/>web · hub · papers"] -- "report + comments" --> C["Critic<br/>checks every part and every claim against the tool results"]
+        C -- "gaps, up to 3 rounds" --> R
+    end
+    C -- "final report + open gaps" --> S
+    S --> A["Answer"]
+    A --> V["After the answer: saver<br/>names the research, reusing an earlier name for the same question"]
+    V -- "question, report, open gaps, sources" --> M
 ```
-question
-  └─ supervisor (recall, remember, forget, research)
-       ├─ research agent: web | hub | papers
-       │     ↕ critic: up to 3 rounds of feedback
-       └─ answer  →  the research is saved to memory
-```
+
+Solid arrows are the flow of a question; dotted arrows are memory reads and writes.
 
 - **Supervisor.** Saves what you say about yourself (preferences, hardware, software) to memory and works it into the question. It sends the question, broken into parts, to the one research agent whose tools can answer it, with earlier research on the question as leads. It answers from the final report and its open gaps. A message with no question gets no research.
 - **Research agents.** Each has its own tools and hands the critic a report (only what answers the question) and comments (parts it couldn't find, parts it reworked and why, replies to feedback).
