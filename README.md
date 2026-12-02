@@ -70,7 +70,11 @@ print(result["messages"][-1].text)
 print(result["report"], result["gaps"], result["sources"])
 ```
 
-`result["exchange"]` holds every report and verdict of the research, in order. `playground.ipynb` runs the spec questions in `SPEC.md`.
+`result["exchange"]` holds every report and verdict of the research, in order. `SPEC.md` has the test questions and what each answer must contain.
+
+## Prompts
+
+Every prompt the agents use is a markdown file in [`src/research_toolkit/prompts/`](src/research_toolkit/prompts/), readable on its own: the system prompts (`supervisor.md`, `web_agent.md`, `hub_agent.md`, `papers_agent.md`, `critic.md`, `research_save.md`, `extractor.md`, `finder.md`) and the task messages (the other files). `{placeholders}` are filled in at run time.
 
 ## Tests
 
