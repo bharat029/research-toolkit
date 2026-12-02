@@ -83,3 +83,7 @@ uv run pytest
 ```
 
 The tests make no model calls.
+
+## License
+
+MIT, see [LICENSE](LICENSE). `fetch.py` is adapted from the MCP fetch server (MIT, Anthropic, PBC); its notice is in the same file.
