@@ -1,9 +1,9 @@
-"""The research agent's answer, and the tool calls it came from."""
+"""The tool calls a research agent's report came from."""
 
 from typing import Any
 
 from langchain.messages import AIMessage, AnyMessage
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 
 class Source(BaseModel):
@@ -11,14 +11,6 @@ class Source(BaseModel):
 
     tool: str
     args: dict[str, Any]
-
-
-class ResearchAgentResponse(BaseModel):
-    """The answer to the user's question."""
-
-    response: str = Field(
-        description="The answer to the question above."
-    )
 
 
 def sources(messages: list[AnyMessage]) -> list[Source]:

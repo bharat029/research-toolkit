@@ -40,7 +40,7 @@ from research_toolkit.memory import (
     read_memories,
 )
 from research_toolkit.prompts import PromptName, load_prompt
-from research_toolkit.response import ResearchAgentResponse, Source, sources
+from research_toolkit.response import Source, sources
 from research_toolkit.scratchpad import (
     FolderScratchpad,
     LongResultMiddleware,
@@ -128,7 +128,7 @@ class ResearchState(ResearchInput):
     exchange: Annotated[Exchange, operator.add]
 
 
-class SupervisorState(AgentState[ResearchAgentResponse]):
+class SupervisorState(AgentState):
     """The supervisor agent's state: the chat, the current question, and its research, cleared when the question comes
     in and set by the research tool."""
 
@@ -438,7 +438,6 @@ def create_research_agent(
         tools=[recall, remember, forget, research_tool],
         system_prompt=load_prompt(name="supervisor").format(today=today),
         middleware=[clear_research, add_memory_index, save],
-        response_format=ResearchAgentResponse,
         state_schema=SupervisorState,
         name="Research Agent",
     )

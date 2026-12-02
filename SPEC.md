@@ -23,6 +23,10 @@ Ask a question; it searches the web (Tavily) and the Hugging Face Hub, and answe
   - file sizes come from Hub file metadata, not guessed from the quant name
   - lists only files under 20 GB (multi-part files counted together)
   - names the top repo by downloads, with its download count
+- [ ] 4. (Hub) What are the latest ternary models available by PrismML?
+  - finds PrismML's Hub account from the tools, not assumed
+  - lists its ternary models newest first, each with its date from the Hub
+  - a model counts as ternary only if its repo (tags, files or card) says so, not from its name alone
 
 ### Every run
 - [ ] 100% of cited tool calls match a call made in that run, checked by code, not by eye.
